@@ -159,6 +159,8 @@ end
 -- not modify it). A window that couldn't be classified yet keeps the list
 -- uncached, so it is asked about again.
 local managedCache = nil
+local lastManaged = {}
+local inGetWindows = false
 
 -- WindowServer reports moves, resizes and restacks only of the windows a
 -- connection asks about, each ask replacing the last: hyprspoon.native.events and
@@ -179,8 +181,24 @@ end
 
 local function managedWindows()
     if managedCache then return managedCache end
+    -- hs.window.filter:getWindows() can synchronously emit windowDestroyed /
+    -- windowNotInCurrentSpace if an app's isRunning() transiently fails.
+    -- Re-entering getWindows() from those callbacks mutates wf.windows mid-loop
+    -- and crashes Lua's `next`; return the last snapshot instead.
+    if inGetWindows then return lastManaged end
     local out, complete, seen = {}, true, {}
-    for _, win in ipairs(S.running.windowFilter and S.running.windowFilter:getWindows() or {}) do
+    local raw = {}
+    if S.running.windowFilter then
+        inGetWindows = true
+        local ok, list = pcall(S.running.windowFilter.getWindows, S.running.windowFilter)
+        inGetWindows = false
+        if ok and type(list) == "table" then
+            raw = list
+        else
+            complete = false
+        end
+    end
+    for _, win in ipairs(raw) do
         local id = win:id()
         if id then
             seen[id] = true
@@ -201,7 +219,12 @@ local function managedWindows()
         end
     end
     if complete and S.running.windowFilter then managedCache = out end
+    if #out > 0 or complete then lastManaged = out end
     return out
+end
+
+local function isInGetWindows()
+    return inGetWindows
 end
 
 -- The hs.window for window `id`, if it's one we manage.
@@ -374,10 +397,30 @@ local function warpToFocusedWindow(delay)
     end
 end
 
+-- True when WindowServer still has window `id`, false otherwise.
+-- Uses no accessibility or LaunchServices calls (which can transiently fail
+-- inside hs.window.filter and emit bogus windowDestroyed events for live apps).
+local function isWindowAlive(id)
+    if not id then return false end
+    local frames = native("frames")
+    if frames and frames.liveIDs then
+        local live = frames.liveIDs()
+        if live then return live[id] == true end
+    end
+    if hs and hs.window and hs.window.list then
+        for _, w in ipairs(hs.window.list(true) or {}) do
+            if w.kCGWindowNumber == id then return true end
+        end
+    end
+    return false
+end
+
 local function stop()
     if watchTimer then watchTimer:stop() end
     if warpTimer then warpTimer:stop() warpTimer = nil end
     managedCache = nil
+    lastManaged = {}
+    inGetWindows = false
     disabled = {}
 end
 
@@ -418,6 +461,8 @@ M.rulesFor = rulesFor
 M.forgetManagedWindows = forgetManagedWindows
 M.watchWindows = watchWindows
 M.managedWindows = managedWindows
+M.inGetWindows = isInGetWindows
+M.isWindowAlive = isWindowAlive
 M.windowFor = windowFor
 M.WARP_MOUSE_EVENT = WARP_MOUSE_EVENT
 M.warpToWindow = warpToWindow

@@ -576,4 +576,24 @@ runIsolated(function()
     if not ok then error(err) end
 end)
 
+-- 11. Util.isWindowAlive prefers native frames.liveIDs() when available.
+runIsolated(function()
+    clearHyprspoon()
+    local noop = function() end
+    hs = {
+        settings = { get = function() return nil end, set = noop },
+        timer = { delayed = { new = function() return { start = noop, stop = noop } end } },
+        processInfo = { processID = 1 },
+        window = { list = function() return {} end },
+    }
+    package.loaded["hyprspoon.tree"] = {}
+    package.loaded["hyprspoon.border"] = { sync = noop, watch = noop }
+    package.loaded["hyprspoon.native.frames"] = {
+        liveIDs = function() return { [42] = true } end,
+    }
+    local Util = require("hyprspoon.util")
+    assert(Util.isWindowAlive(42) == true, "liveIDs confirms window on any Space is alive")
+    assert(Util.isWindowAlive(99) == false, "liveIDs confirms missing window is gone")
+end)
+
 print("Cleanup regression tests passed")

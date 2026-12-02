@@ -50,4 +50,34 @@ hs.axuielement.windowElement = function() return nil end
 Util.forgetManagedWindows()
 assert(ids(Util.managedWindows()) == "1,2")
 
+-- Re-entering managedWindows() while windowFilter:getWindows() is mid-call
+-- (e.g. from a synchronous windowNotInCurrentSpace / windowDestroyed callback)
+-- must not re-enter getWindows(), and must report inGetWindows() == true.
+local getCalls, reenteredResult, sawInGet = 0, nil, false
+S.running.windowFilter.getWindows = function()
+    getCalls = getCalls + 1
+    if getCalls == 1 then
+        sawInGet = Util.inGetWindows()
+        Util.forgetManagedWindows()
+        reenteredResult = Util.managedWindows()
+    end
+    return filterWins
+end
+Util.forgetManagedWindows()
+assert(ids(Util.managedWindows()) == "1,2")
+assert(getCalls == 1, "re-entrant managedWindows must not call getWindows() again")
+assert(sawInGet == true and Util.inGetWindows() == false, "inGetWindows reflects active call")
+assert(ids(reenteredResult) == "1,2", "re-entrant call gets the last snapshot")
+
+-- Even if getWindows() throws, inGetWindows resets cleanly.
+S.running.windowFilter.getWindows = function() error("boom") end
+Util.forgetManagedWindows()
+assert(ids(Util.managedWindows()) == "")
+assert(Util.inGetWindows() == false, "inGetWindows resets after error")
+
+-- isWindowAlive falls back to hs.window.list(true) when native frames isn't loaded.
+hs.window = { list = function() return { { kCGWindowNumber = 77 } } end }
+assert(Util.isWindowAlive(77) == true, "on-screen window is alive via hs.window.list")
+assert(Util.isWindowAlive(88) == false, "missing window is not alive")
+
 print("Managed windows tests passed")

@@ -662,44 +662,66 @@ function M:start(opts)
     Util.native("frames")
 
     -- Forget per-window state once a window is gone.
+    local function forgetWindow(id)
+        Discover.cancelLayoutCheck(id)
+        S.fullscreen[id], S.offSpace[id], S.slots[id] = nil, nil, nil
+        S.pseudoAway[id] = nil
+        Tree.forget(id)
+        -- A set's tile stays maximized for the member shown next.
+        local set = Tree.setOf(id)
+        local handedOn = set and set.windowID == id and #set.members > 1
+        for key, maxID in pairs(S.maximized) do
+            if maxID == id and not handedOn then S.maximized[key], S.filled[key] = nil, nil end
+        end
+        Spaces.forget(id)
+        Float.forgetFloat(id)
+        if Layout.forget then Layout.forget(id) end
+        if Scroll.forget then Scroll.forget(id) end
+        if Actions.forget then Actions.forget(id) end
+        Util.windowKinds[id] = nil
+        Util.windowRules[id] = nil
+        S.floatingFrames[id] = nil
+        Util.winByID[id] = nil
+        Util.pidByID[id] = nil
+        S.windowInfo[id] = nil
+        S.applied[id] = nil
+        -- Kept briefly: the retile that notices the close still needs it
+        -- to tell whether this was the focused window.
+        local timer
+        timer = hs.timer.doAfter(1, function()
+            destroyTimers[timer] = nil
+            for i = #Util.focusHistory, 1, -1 do
+                if Util.focusHistory[i] == id then table.remove(Util.focusHistory, i) end
+            end
+            Util.focusTimes[id] = nil
+        end)
+        if timer then destroyTimers[timer] = true end
+    end
+
     filter:subscribe(hs.window.filter.windowDestroyed, function(win)
         Util.forgetManagedWindows()
         local id = win and win:id()
-        if id then
-            Discover.cancelLayoutCheck(id)
-            S.fullscreen[id], S.offSpace[id], S.slots[id] = nil, nil, nil
-            S.pseudoAway[id] = nil
-            Tree.forget(id)
-            -- A set's tile stays maximized for the member shown next.
-            local set = Tree.setOf(id)
-            local handedOn = set and set.windowID == id and #set.members > 1
-            for key, maxID in pairs(S.maximized) do
-                if maxID == id and not handedOn then S.maximized[key], S.filled[key] = nil, nil end
-            end
-            Spaces.forget(id)
-            Float.forgetFloat(id)
-            if Layout.forget then Layout.forget(id) end
-            if Scroll.forget then Scroll.forget(id) end
-            if Actions.forget then Actions.forget(id) end
-            Util.windowKinds[id] = nil
-            Util.windowRules[id] = nil
-            S.floatingFrames[id] = nil
-            Util.winByID[id] = nil
-            Util.pidByID[id] = nil
-            S.windowInfo[id] = nil
-            S.applied[id] = nil
-            -- Kept briefly: the retile that notices the close still needs it
-            -- to tell whether this was the focused window.
+        if not id then return end
+        if Util.isWindowAlive and Util.isWindowAlive(id) then
+            -- hs.window.filter can falsely destroy a running app when
+            -- NSRunningApplication transiently fails for its pid (or
+            -- WindowServer hasn't torn down a closing window yet). Confirm
+            -- against WindowServer before dropping workspace/parking state,
+            -- and clear any spurious offSpace from Window:destroyed().
+            Util.dlog("windowDestroyed id=%s still live in WindowServer; deferring", tostring(id))
+            S.offSpace[id] = nil
             local timer
-            timer = hs.timer.doAfter(1, function()
+            timer = hs.timer.doAfter(0.25, function()
                 destroyTimers[timer] = nil
-                for i = #Util.focusHistory, 1, -1 do
-                    if Util.focusHistory[i] == id then table.remove(Util.focusHistory, i) end
+                if not Util.isWindowAlive(id) then
+                    forgetWindow(id)
+                    Layout.scheduleRetile(false)
                 end
-                Util.focusTimes[id] = nil
             end)
             if timer then destroyTimers[timer] = true end
+            return
         end
+        forgetWindow(id)
     end)
 
     -- Retile when the set of manageable windows changes.
@@ -740,7 +762,8 @@ function M:start(opts)
         -- the filter's list has dropped the old Space's, and a pass then
         -- would lay the old windows out in the new Space's tree.
         local created = event == hs.window.filter.windowCreated
-        Layout.scheduleRetile(false, win and created and not Layout.mayBeTab(win))
+        local inFilter = Util.inGetWindows and Util.inGetWindows()
+        Layout.scheduleRetile(false, not inFilter and win and created and not Layout.mayBeTab(win))
         Layout.scheduleRecheck()
     end)
 
@@ -786,18 +809,19 @@ function M:start(opts)
         Groupbar.update()
         Discover.markDirty(win)
         Focus.invalidateWindowCache()
+        local inFilter = Util.inGetWindows and Util.inGetWindows()
         if event == hs.window.filter.windowNotInCurrentSpace then
             -- Also how a tab swap looks, with the new tab arriving a moment
             -- later: wait for it instead of treating this as a close.
             if id and Discover.isNativeTab(win) then
                 S.offSpace[id] = nil
-                Layout.scheduleRetile(false, true)
+                Layout.scheduleRetile(false, not inFilter)
             else
                 Layout.scheduleRetile(false, false, Layout.BSP_TAB_SETTLE)
             end
         else
-            Layout.scheduleRetile(false, true)
-            if event == hs.window.filter.windowDestroyed then Layout.windowGone(win) end
+            Layout.scheduleRetile(false, not inFilter)
+            if not inFilter and event == hs.window.filter.windowDestroyed then Layout.windowGone(win) end
         end
         Layout.scheduleRecheck()
     end)

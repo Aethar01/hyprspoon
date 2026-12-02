@@ -261,8 +261,24 @@ local function withRecentlyChangedApps(windows)
                 if d.pid == pid and states and not states[id] then nativeWindows[id] = nil end
             end
         elseif not app then
-            appCache[pid], repairBackoff[pid] = nil, nil
-            for id, d in pairs(nativeWindows) do if d.pid == pid then nativeWindows[id] = nil end end
+            local states = snapshot and snapshot[pid]
+            if states and next(states) then
+                -- Transient NSRunningApplication lookup failure: WindowServer
+                -- still has windows for this pid, so keep the last snapshot.
+                local cached = appCache[pid]
+                if cached then
+                    for _, w in ipairs(cached.shown) do S.nativeShown[#S.nativeShown + 1] = w end
+                    for _, win in ipairs(cached.wins) do
+                        local id = win:id()
+                        if id and not seen[id] and (states[id] == "shown" or states[id] == "unknown") then
+                            out[#out + 1], seen[id] = win, true
+                        end
+                    end
+                end
+            else
+                appCache[pid], repairBackoff[pid] = nil, nil
+                for id, d in pairs(nativeWindows) do if d.pid == pid then nativeWindows[id] = nil end end
+            end
         end
     end
     -- Util.managedWindows adds the shown native windows the filter misses,
