@@ -30,6 +30,7 @@ typedef struct {
     bool fallback;      // file-loaded wallpaper fallback (aspect-fill; upgrade on live capture)
     bool black;         // live wallpaper capture was solid black (eligible for settle retry)
     double taken;
+    uint64_t imageGen;  // monotonic ID incremented whenever `image` changes
     int winCount;
     uint32_t wids[MAX_SHOT_WINS];
     CGRect winRects[MAX_SHOT_WINS];
@@ -91,6 +92,7 @@ Motion slideReadMotion(lua_State *L, int index, Motion fallback);
 // Overview lifecycle hooks (implemented in overview.m, called from slide.m).
 void overviewInit(void);
 void overviewStopNow(void);
+void overviewForget(const char *monitor);
 void overviewCancelTimers(void);
 void overviewReleaseAll(void);
 

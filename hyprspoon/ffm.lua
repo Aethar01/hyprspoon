@@ -122,9 +122,12 @@ local function ffmFocusPending()
     end
 end
 
+local NOTHING = { nothing = true }
+local overNothing = false
+
 -- The pointer is at `point`, over a window other than last time (or we
--- can't tell: no snapshot).
-local function onPointer(point)
+-- can't tell: no snapshot). `resolved` may supply an already-computed entry.
+local function onPointer(point, resolved, hasResolved)
     if not S.cfg.focusFollowsMouse or S.dragState or S.barDragging or S.overviewOpen then return end
     -- The pointer moving is the surest sign the lock screen has gone, even
     -- when no unlock notification came.
@@ -133,15 +136,19 @@ local function onPointer(point)
         unlock()
     end
 
-    local entry = Focus.snapshotEntryAt(point)
+    local entry = hasResolved and resolved or Focus.snapshotEntryAt(point)
     S.ffmLastWindow = entry
-    if entry and S.ffmFocusedID ~= entry.id then
-        -- Only focus once the pointer has settled, so skimming across
-        -- windows doesn't flicker focus through each of them.
-        ffmPending = entry
-        S.running.ffmTimer:start()
-    elseif not entry then
-        ffmPending = { nothing = true }
+    if entry then
+        overNothing = false
+        if S.ffmFocusedID ~= entry.id then
+            -- Only focus once the pointer has settled, so skimming across
+            -- windows doesn't flicker focus through each of them.
+            ffmPending = entry
+            S.running.ffmTimer:start()
+        end
+    elseif not overNothing then
+        overNothing = true
+        ffmPending = NOTHING
         S.running.ffmTimer:start()
     end
 end
@@ -160,12 +167,15 @@ local function onMouseMoved(event)
     local point = event:location()
 
     -- Fast path: still inside the same window (no accessibility calls).
-    if not locked and S.ffmLastWindow and S.ffmSnapshot and Util.pointInFrame(point, S.ffmLastWindow.frame)
-       and Focus.snapshotEntryAt(point) == S.ffmLastWindow then
-        return false
+    local entry, hasResolved = nil, false
+    if not locked and S.ffmSnapshot then
+        entry = Focus.snapshotEntryAt(point)
+        hasResolved = true
+        if entry and entry == S.ffmLastWindow then return false end
+        if not entry and overNothing then return false end
     end
 
-    onPointer(point)
+    onPointer(point, entry, hasResolved)
     return false
 end
 
@@ -190,6 +200,7 @@ end
 
 -- The snapshot is out of date.
 local function snapshotDropped()
+    overNothing = false
     if hover then hover.invalidate() end
 end
 
@@ -229,6 +240,7 @@ end
 -- Forgets the window waiting for the hover timer (reload, shutdown).
 local function stop()
     ffmPending = nil
+    overNothing = false
     locked = false
     stopResync()
     if hover then hover.stop() end

@@ -18,6 +18,9 @@
 // frame it was last given stands in for asking the app where it is.
 void framesSet(pid_t pid, uint32_t wid, CGRect target, double duration, bool sole);
 
+// Clears `sole` on a finished drag so its request slot can be reclaimed.
+void framesClearSole(uint32_t wid);
+
 // Waits until the app's queue has applied everything asked of it so far.
 void framesWait(pid_t pid);
 

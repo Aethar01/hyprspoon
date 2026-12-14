@@ -89,15 +89,20 @@ static os_unfair_lock queriesLock = OS_UNFAIR_LOCK_INIT;
 static atomic_bool cancelling;
 
 static void pushDictionary(lua_State *L, CFDictionaryRef dict) {
-    lua_newtable(L);
-    if (!dict) return;
+    if (!dict) {
+        lua_newtable(L);
+        return;
+    }
     CFIndex count = CFDictionaryGetCount(dict);
+    lua_createtable(L, 0, (int)count);
     if (count <= 0) return;
-    const void **keys = calloc((size_t)count, sizeof(void *));
-    const void **values = calloc((size_t)count, sizeof(void *));
+    const void *stackKeys[64];
+    const void *stackVals[64];
+    const void **keys = count <= 64 ? stackKeys : calloc((size_t)count, sizeof(void *));
+    const void **values = count <= 64 ? stackVals : calloc((size_t)count, sizeof(void *));
     if (!keys || !values) {
-        free(keys);
-        free(values);
+        if (keys != stackKeys) free(keys);
+        if (values != stackVals) free(values);
         return;
     }
     CFDictionaryGetKeysAndValues(dict, keys, values);
@@ -108,8 +113,8 @@ static void pushDictionary(lua_State *L, CFDictionaryRef dict) {
         else pushString(L, values[i]);
         lua_rawseti(L, -2, key);
     }
-    free(keys);
-    free(values);
+    if (keys != stackKeys) free(keys);
+    if (values != stackVals) free(values);
 }
 
 static CFMutableDictionaryRef dictionary(void) {
@@ -125,27 +130,35 @@ static void put(CFMutableDictionaryRef dict, int64_t id, CFTypeRef value) {
 
 // All cache users run on the owning app's serial worker. The dictionary
 // itself is shared by app queues, so retain elements while holding its lock.
+// Keyed by packed ((uint64_t)pid << 32) | wid directly to avoid CFString allocs.
+_Static_assert(sizeof(uintptr_t) >= sizeof(uint64_t), "64-bit pointer required for packed tab cache key");
 static CFMutableDictionaryRef cachedWindows;
 static os_unfair_lock cacheLock = OS_UNFAIR_LOCK_INIT;
+static dispatch_queue_t snapshotQueue = NULL;
+
+static const void *cacheKey(pid_t pid, uint32_t wid) {
+    uint64_t packed = ((uint64_t)(uint32_t)pid << 32) | (uint64_t)wid;
+    return (const void *)(uintptr_t)packed;
+}
 
 void tabsRemember(pid_t pid, uint32_t wid, AXUIElementRef element) {
-    CFStringRef key = CFStringCreateWithFormat(NULL, NULL, CFSTR("%d:%u"), pid, wid);
+    if (!wid) return;
+    const void *key = cacheKey(pid, wid);
     os_unfair_lock_lock(&cacheLock);
-    if (!cachedWindows) cachedWindows = dictionary();
+    if (!cachedWindows) cachedWindows = CFDictionaryCreateMutable(NULL, 0, NULL, &kCFTypeDictionaryValueCallBacks);
     if (CFDictionaryGetCount(cachedWindows) >= 512) CFDictionaryRemoveAllValues(cachedWindows);
     if (element) CFDictionarySetValue(cachedWindows, key, element);
     else CFDictionaryRemoveValue(cachedWindows, key);
     os_unfair_lock_unlock(&cacheLock);
-    CFRelease(key);
 }
 
 static AXUIElementRef cachedWindow(pid_t pid, uint32_t wid) {
-    CFStringRef key = CFStringCreateWithFormat(NULL, NULL, CFSTR("%d:%u"), pid, wid);
+    if (!wid) return NULL;
+    const void *key = cacheKey(pid, wid);
     os_unfair_lock_lock(&cacheLock);
     AXUIElementRef win = cachedWindows ? (AXUIElementRef)CFDictionaryGetValue(cachedWindows, key) : NULL;
     if (win) CFRetain(win);
     os_unfair_lock_unlock(&cacheLock);
-    CFRelease(key);
     return win;
 }
 
@@ -167,10 +180,19 @@ static void queryDone(void *context) {
     while (*link && *link != q) link = &(*link)->next;
     if (*link) *link = q->next;
     os_unfair_lock_unlock(&queriesLock);
-    if (luaCallbackPush(&q->callback)) {
-        if (q->result) pushDictionary(q->callback.L, q->result);
-        else lua_pushnil(q->callback.L);
-        luaCallbackCall(&q->callback, 1);
+    LuaCallback cb = q->callback;
+    q->callback = (LuaCallback)LUA_CALLBACK_NONE;
+    if (luaCallbackPush(&cb)) {
+        // Release the one-shot registry ref before calling into Lua so a
+        // synchronous reload inside the callback cannot unref a closed state.
+        lua_State *L = cb.L;
+        luaCallbackClear(&cb);
+        LuaCallback call = { L, LUA_NOREF };
+        if (q->result) pushDictionary(L, q->result);
+        else lua_pushnil(L);
+        luaCallbackCall(&call, 1);
+    } else {
+        luaCallbackClear(&cb);
     }
     freeQuery(q);
 }
@@ -190,9 +212,16 @@ static void closeListConnection(void);
 
 // After the workers have drained (frames.c's l_gc).
 void tabsStop(void) {
+    if (snapshotQueue) {
+        dispatch_sync(snapshotQueue, ^{});
+        dispatch_release(snapshotQueue);
+        snapshotQueue = NULL;
+    }
     closeListConnection();
+    os_unfair_lock_lock(&cacheLock);
     if (cachedWindows) CFRelease(cachedWindows);
     cachedWindows = NULL;
+    os_unfair_lock_unlock(&cacheLock);
     os_unfair_lock_lock(&queriesLock);
     TabQuery *list = queries;
     queries = NULL;
@@ -209,14 +238,14 @@ static void finishQuery(TabQuery *q) {
     CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 
-static TabQuery *newQuery(lua_State *L, pid_t pid, int callback) {
+static TabQuery *newQuery(lua_State *L, pid_t pid, int callback, dispatch_queue_t queueOverride) {
     if (callback) luaL_checktype(L, callback, LUA_TFUNCTION);
     TabQuery *q = calloc(1, sizeof(*q));
     q->pid = pid;
     atomic_init(&q->cancelled, false);
     q->callback = (LuaCallback)LUA_CALLBACK_NONE;
     if (callback) luaCallbackSet(&q->callback, L, callback);
-    q->queue = framesWorker(pid);
+    q->queue = queueOverride ? queueOverride : framesWorker(pid);
     if (q->queue) dispatch_retain(q->queue);
     CFRunLoopSourceContext context = {0};
     context.info = q;
@@ -297,7 +326,13 @@ static int l_tabWindows(lua_State *L) {
         luaL_checkinteger(L, -2);
         lua_pop(L, 1);
     }
-    TabQuery *q = newQuery(L, pid, 3);
+    // Cancel any overlapping non-raise scan for the same app so remote token
+    // sweeps do not pile up on the app's serial queue.
+    os_unfair_lock_lock(&queriesLock);
+    for (TabQuery *old = queries; old; old = old->next)
+        if (old->pid == pid && !old->raise) atomic_store(&old->cancelled, true);
+    os_unfair_lock_unlock(&queriesLock);
+    TabQuery *q = newQuery(L, pid, 3, NULL);
     q->wanted = dictionary();
     lua_pushnil(L);
     while (lua_next(L, 2)) {
@@ -358,6 +393,7 @@ static void drainListEvents(void *unused) {
 }
 
 static void openListConnection(void) {
+    closeListConnection();
     newConnection = dlsym(RTLD_DEFAULT, "SLSNewConnection");
     releaseConnection = dlsym(RTLD_DEFAULT, "SLSReleaseConnection");
     eventPort = dlsym(RTLD_DEFAULT, "SLSGetEventPort");
@@ -388,6 +424,12 @@ static void openListConnection(void) {
         dispatch_source_set_event_handler_f(listDrain, drainListEvents);
         dispatch_resume(listDrain);
         dispatch_async_f(listDrainQueue, NULL, drainListEvents);
+    } else {
+        // Never leave an undrained WindowServer connection open.
+        dispatch_release(listDrainQueue);
+        listDrainQueue = NULL;
+        releaseConnection(listCid);
+        listCid = 0;
     }
 }
 
@@ -411,13 +453,18 @@ static void closeListConnection(void) {
 }
 
 // Window `wid` of app `owner`, at `layer`, goes into `result` as shown, a
-// background tab, on another Space (other) or unknown.
+// background tab, on another Space (other) or unknown. Only normal-layer
+// windows (layer == 0) participate in tiling/tabs; skipping menus, tooltips,
+// overlays and status items avoids spurious snapshot diffs and retiles.
 static void classify(CFMutableDictionaryRef result, int owner, uint32_t wid, int layer, bool on) {
-    CFStringRef state = CFSTR("other");
-    if (layer == 0 && on) state = CFSTR("shown");
-    else if (layer == 0) {
+    if (layer != 0) return;
+    CFStringRef state;
+    if (on) {
+        state = CFSTR("shown");
+    } else {
+        int cid = listCid ? listCid : mainConnection();
         CFArrayRef ids = slWindowList(wid);
-        CFArrayRef spaces = windowSpaces(mainConnection(), 7, ids);
+        CFArrayRef spaces = windowSpaces(cid, 7, ids);
         CFRelease(ids);
         // A destroyed or unqueryable window is uncertain, not closed.
         state = CFSTR("unknown");
@@ -512,7 +559,8 @@ static void readSnapshot(void *context) {
 }
 
 static int l_tabSnapshot(lua_State *L) {
-    TabQuery *q = newQuery(L, 0, 1);
+    if (!snapshotQueue) snapshotQueue = dispatch_queue_create("hyprspoon.tabs.snapshot", DISPATCH_QUEUE_SERIAL);
+    TabQuery *q = newQuery(L, 0, 1, snapshotQueue);
     if (q->queue) dispatch_async_f(q->queue, q, readSnapshot);
     else finishQuery(q);
     return 0;
@@ -614,7 +662,7 @@ static int l_tabShow(lua_State *L) {
     for (TabQuery *old = queries; old; old = old->next)
         if (old->pid == pid && old->raise) atomic_store(&old->cancelled, true);
     os_unfair_lock_unlock(&queriesLock);
-    TabQuery *q = newQuery(L, pid, 0);
+    TabQuery *q = newQuery(L, pid, 0, NULL);
     q->wanted = dictionary();
     put(q->wanted, wid, kCFBooleanTrue);
     q->raise = wid;

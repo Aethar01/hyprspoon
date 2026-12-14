@@ -206,15 +206,20 @@ static CGRect shrunk(CGRect f, CGFloat scale) {
 
 // LiftClaim (lift.h), on slide.m's queue.
 static bool claimLift(unsigned serial) {
+    RingPreview preview = NULL;
+    uint32_t wid = 0;
+    CGRect ring = CGRectZero;
     os_unfair_lock_lock(&liftLock);
     bool take = liftState == LIFT_WAITING && serial == liftSerial;
     if (take) {
         liftState = LIFT_TAKEN;
         framesSet(liftPid, liftWid, liftPark, 0, true);
-        CGRect ring = shrunk(liftLast, liftScale);
-        if (liftPreview) liftPreview(liftWid, &ring);
+        ring = shrunk(liftLast, liftScale);
+        wid = liftWid;
+        preview = liftPreview;
     }
     os_unfair_lock_unlock(&liftLock);
+    if (preview) preview(wid, &ring);
     return take;
 }
 
@@ -222,13 +227,18 @@ static bool claimLift(unsigned serial) {
 // back from where it was parked to `frame` (NULL: the drag's last; always
 // its own frame if dragEnd kept it parked). True if it was parked.
 static bool unlift(const CGRect *frame) {
+    uint32_t wid = 0;
     os_unfair_lock_lock(&liftLock);
     bool taken = liftState == LIFT_TAKEN;
-    if (taken) framesSet(liftPid, liftWid, frame && !liftKept ? *frame : liftLast, 0, true);
+    if (taken) {
+        wid = liftWid;
+        framesSet(liftPid, liftWid, frame && !liftKept ? *frame : liftLast, 0, true);
+    }
     liftKept = false;
     liftState = LIFT_NONE;
     liftPreview = NULL;
     os_unfair_lock_unlock(&liftLock);
+    if (taken) framesClearSole(wid);
     return taken;
 }
 
@@ -270,8 +280,8 @@ static void giveLifted(void) {
     CGRect ring = lifted ? shrunk(drag.last, liftScale) : drag.last;
     liftLast = drag.last;
     if (!lifted) framesSet(drag.pid, drag.wid, drag.last, 0, drag.given);
-    if (drag.preview) drag.preview(drag.wid, &ring);
     os_unfair_lock_unlock(&liftLock);
+    if (drag.preview) drag.preview(drag.wid, &ring);
     drag.lifter->move(drag.serial, drag.last);
 }
 
@@ -563,6 +573,7 @@ static int l_end(lua_State *L) {
         }
     }
     bool lifted = unlift(given ? &drag.last : &drag.frame);
+    framesClearSole(drag.wid);
     if (!given) {
         if (lifted) framesWait(drag.pid);
         endPreview();

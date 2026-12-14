@@ -210,71 +210,108 @@ static CTFontRef titleFont = NULL;
 static CIContext *blurCIContext = NULL;
 
 typedef struct {
+    char monitor[MONITOR_ID_MAX];
     char path[512];
+    uint64_t imageGen;
     CGImageRef image;
 } FileWallEntry;
 
 typedef struct {
-    CGImageRef srcPtr;
-    double srcTaken;
+    char monitor[MONITOR_ID_MAX];
+    uint64_t srcGen;
     double radius;
     CGImageRef blurred;
 } BlurCacheEntry;
 
+static uint64_t nextFileWallGen = 1ULL << 48; // disjoint from slide.m's nextShotGen
 static FileWallEntry fileWallCache[MAX_OVERVIEW_DISPLAYS];
 static BlurCacheEntry blurCache[MAX_OVERVIEW_DISPLAYS];
 
-static void clearWallpaperCaches(void) {
-    for (int i = 0; i < MAX_OVERVIEW_DISPLAYS; i++) {
-        if (fileWallCache[i].image) {
-            CGImageRelease(fileWallCache[i].image);
-            fileWallCache[i].image = NULL;
-        }
-        fileWallCache[i].path[0] = '\0';
-        if (blurCache[i].blurred) {
-            CGImageRelease(blurCache[i].blurred);
-            blurCache[i].blurred = NULL;
-        }
-        memset(&blurCache[i], 0, sizeof(blurCache[i]));
-    }
+static void releaseBlurContext(void) {
     if (blurCIContext) {
         [blurCIContext release];
         blurCIContext = nil;
     }
 }
 
-static CGImageRef loadWallpaperFile(int slot, const char *path) {
+static void clearWallpaperCacheSlot(int i) {
+    if (fileWallCache[i].image) {
+        CGImageRelease(fileWallCache[i].image);
+        fileWallCache[i].image = NULL;
+    }
+    memset(&fileWallCache[i], 0, sizeof(fileWallCache[i]));
+    if (blurCache[i].blurred) {
+        CGImageRelease(blurCache[i].blurred);
+        blurCache[i].blurred = NULL;
+    }
+    memset(&blurCache[i], 0, sizeof(blurCache[i]));
+}
+
+static void clearWallpaperCaches(void) {
+    for (int i = 0; i < MAX_OVERVIEW_DISPLAYS; i++) clearWallpaperCacheSlot(i);
+    releaseBlurContext();
+}
+
+void overviewForget(const char *monitor) {
+    if (!monitor || !monitor[0]) {
+        clearWallpaperCaches();
+        return;
+    }
+    for (int i = 0; i < MAX_OVERVIEW_DISPLAYS; i++) {
+        if (strcmp(fileWallCache[i].monitor, monitor) == 0 || strcmp(blurCache[i].monitor, monitor) == 0) {
+            clearWallpaperCacheSlot(i);
+        }
+    }
+    releaseBlurContext();
+}
+
+static CGImageRef loadWallpaperFile(int slot, const char *monitor, const char *path, int maxPx, uint64_t *genOut) {
+    if (genOut) *genOut = 0;
     if (!path || !path[0] || slot < 0 || slot >= MAX_OVERVIEW_DISPLAYS) return NULL;
     if (fileWallCache[slot].image && strcmp(fileWallCache[slot].path, path) == 0) {
+        if (genOut) *genOut = fileWallCache[slot].imageGen;
         return fileWallCache[slot].image;
     }
     if (fileWallCache[slot].image) {
         CGImageRelease(fileWallCache[slot].image);
         fileWallCache[slot].image = NULL;
     }
-    fileWallCache[slot].path[0] = '\0';
+    memset(&fileWallCache[slot], 0, sizeof(fileWallCache[slot]));
 
     NSString *nsPath = [NSString stringWithUTF8String:path];
     if (!nsPath) return NULL;
     NSURL *url = [NSURL fileURLWithPath:nsPath];
     CGImageSourceRef src = CGImageSourceCreateWithURL((CFURLRef)url, NULL);
     if (!src) return NULL;
-    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    int px = maxPx < 1024 ? 1024 : (maxPx > 3840 ? 3840 : maxPx);
+    NSDictionary *opts = @{
+        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (id)kCGImageSourceThumbnailMaxPixelSize: @(px),
+    };
+    CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0, (CFDictionaryRef)opts);
+    if (!img) img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
     CFRelease(src);
     if (!img) return NULL;
 
+    if (monitor && monitor[0]) {
+        strncpy(fileWallCache[slot].monitor, monitor, sizeof(fileWallCache[slot].monitor) - 1);
+        fileWallCache[slot].monitor[sizeof(fileWallCache[slot].monitor) - 1] = '\0';
+    }
     strncpy(fileWallCache[slot].path, path, sizeof(fileWallCache[slot].path) - 1);
     fileWallCache[slot].path[sizeof(fileWallCache[slot].path) - 1] = '\0';
+    fileWallCache[slot].imageGen = ++nextFileWallGen;
     fileWallCache[slot].image = img;
+    if (genOut) *genOut = fileWallCache[slot].imageGen;
     return img;
 }
 
 // Produces (or returns cached) a GPU-blurred CGImageRef of `src` at half-res
 // with edge clamping so borders never feather to transparent.
-static CGImageRef blurredWallpaperFor(int slot, CGImageRef src, double srcTaken, double radius) {
-    if (!src || radius <= 0.5 || slot < 0 || slot >= MAX_OVERVIEW_DISPLAYS) return NULL;
+static CGImageRef blurredWallpaperFor(int slot, const char *monitor, CGImageRef src, uint64_t srcGen, double radius) {
+    if (!src || !srcGen || radius <= 0.5 || slot < 0 || slot >= MAX_OVERVIEW_DISPLAYS) return NULL;
     BlurCacheEntry *c = &blurCache[slot];
-    if (c->blurred && c->srcPtr == src && fabs(c->srcTaken - srcTaken) < 1e-6 && fabs(c->radius - radius) < 0.25) {
+    if (c->blurred && c->srcGen == srcGen && fabs(c->radius - radius) < 0.25) {
         return c->blurred;
     }
     if (c->blurred) {
@@ -304,8 +341,12 @@ static CGImageRef blurredWallpaperFor(int slot, CGImageRef src, double srcTaken,
     CGImageRef rendered = [blurCIContext createCGImage:output fromRect:extent];
     if (!rendered) return NULL;
 
-    c->srcPtr = src;
-    c->srcTaken = srcTaken;
+    c->monitor[0] = '\0';
+    if (monitor && monitor[0]) {
+        strncpy(c->monitor, monitor, sizeof(c->monitor) - 1);
+        c->monitor[sizeof(c->monitor) - 1] = '\0';
+    }
+    c->srcGen = srcGen;
     c->radius = radius;
     c->blurred = rendered;
     return rendered;
@@ -380,9 +421,11 @@ static void ovCloseFinished(void *unused) {
     if (ovClosingGen != ovGeneration) return;
     ovOpen = false;
     for (int i = 0; i < MAX_OVERVIEW_DISPLAYS; i++) {
-        clearDisplayLayers(&ovDisplays[i]);
-        slideOrderOverlay(ovDisplays[i].wid, &ovDisplays[i].shown, false, OVERVIEW_LEVEL);
+        OvDisplayView *d = &ovDisplays[i];
+        clearDisplayLayers(d);
+        slideReleaseOverlay(&d->wid, &d->context, &d->root, &d->shown, &d->placed, &d->placedScale);
     }
+    releaseBlurContext();
     ovDisplayCount = 0;
 }
 
@@ -394,9 +437,11 @@ static void stopOverviewOnQueue(void) {
         dispatch_source_set_timer(ovCloseTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
     }
     for (int i = 0; i < MAX_OVERVIEW_DISPLAYS; i++) {
-        clearDisplayLayers(&ovDisplays[i]);
-        slideOrderOverlay(ovDisplays[i].wid, &ovDisplays[i].shown, false, OVERVIEW_LEVEL);
+        OvDisplayView *d = &ovDisplays[i];
+        clearDisplayLayers(d);
+        slideReleaseOverlay(&d->wid, &d->context, &d->root, &d->shown, &d->placed, &d->placedScale);
     }
+    releaseBlurContext();
     ovDisplayCount = 0;
 }
 
@@ -655,8 +700,9 @@ static void buildDisplay(int idx, const OvOpenSpec *spec) {
     d->wsCount = ds->wsCount;
 
     Shot *wall = (spec->captures && slideCanCapture()) ? slideWallpaper(ds->monitor, ds->frame) : NULL;
-    CGImageRef wallImg = wall ? wall->image : loadWallpaperFile(idx, ds->wallpaperPath);
-    double wallTaken = wall ? wall->taken : 1.0;
+    uint64_t wallGen = wall ? wall->imageGen : 0;
+    int maxWallPx = (int)(fmax(fw, fh) * fmax(1.0, ds->scale));
+    CGImageRef wallImg = wall ? wall->image : loadWallpaperFile(idx, ds->monitor, ds->wallpaperPath, maxWallPx, &wallGen);
     bool wallFromShot = (wall != NULL && wall->image != NULL && !wall->fallback);
     CGRect wallRect = CGRectMake(0, 0, fw, fh);
     if (wallFromShot) {
@@ -681,7 +727,7 @@ static void buildDisplay(int idx, const OvOpenSpec *spec) {
     CGColorRelease(bgColor);
     if (spec->backdropWallpaper && wallImg) {
         CGImageRef bgImg = (spec->backdropBlur > 0.5)
-            ? blurredWallpaperFor(idx, wallImg, wallTaken, spec->backdropBlur)
+            ? blurredWallpaperFor(idx, ds->monitor, wallImg, wallGen, spec->backdropBlur)
             : NULL;
         CALayer *wpBg = [CALayer layer];
         wpBg.frame = wallRect;
@@ -821,6 +867,11 @@ static void buildDisplay(int idx, const OvOpenSpec *spec) {
                 container.shadowOpacity = 0.45f;
                 container.shadowRadius = 14.0 / zoom;
                 container.shadowOffset = CGSizeMake(0, 6.0 / zoom);
+                CGFloat cr = fmin(winRad, fmin(local.size.width, local.size.height) * 0.5);
+                CGPathRef sp = CGPathCreateWithRoundedRect(
+                    CGRectMake(0, 0, local.size.width, local.size.height), cr, cr, NULL);
+                container.shadowPath = sp;
+                CGPathRelease(sp);
             }
             CALayer *content = makeWindowContentLayer(ds->monitor, w->wid, local, winRad, w->app, w->title,
                                                       ds->scale, zoom, spec->captures);
@@ -1293,14 +1344,17 @@ int l_overviewOpen(lua_State *L) {
         captureVisibleWindows(spec);
 
         for (int i = spec->displayCount; i < MAX_OVERVIEW_DISPLAYS; i++) {
-            clearDisplayLayers(&ovDisplays[i]);
-            slideOrderOverlay(ovDisplays[i].wid, &ovDisplays[i].shown, false, OVERVIEW_LEVEL);
+            OvDisplayView *d = &ovDisplays[i];
+            clearDisplayLayers(d);
+            slideReleaseOverlay(&d->wid, &d->context, &d->root, &d->shown, &d->placed, &d->placedScale);
+            clearWallpaperCacheSlot(i);
         }
         ovDisplayCount = spec->displayCount;
         for (int i = 0; i < spec->displayCount; i++) {
             buildDisplay(i, spec);
             if (ovDisplays[i].shown) ok = true;
         }
+        releaseBlurContext();
         ovOpen = ok;
     });
 
@@ -1410,13 +1464,16 @@ int l_overviewUpdate(lua_State *L) {
                         [wv->stripLayer addAnimation:slideAnimate(m, kPosXKey, @(fromX), @(toX), 0) forKey:kPosXKey];
                     }
                 }
+                bool styleChanged = (d->activeWs != du->activeWs || d->selectedWin != du->selectedWin
+                    || d->hoveredWin != du->hoveredWin || d->dropWs != du->dropWs
+                    || d->hoveredShelf != du->hoveredShelf || d->dropShelf != du->dropShelf);
                 d->activeWs = du->activeWs;
                 d->selectedWin = du->selectedWin;
                 d->hoveredWin = du->hoveredWin;
                 d->dropWs = du->dropWs;
                 d->hoveredShelf = du->hoveredShelf;
                 d->dropShelf = du->dropShelf;
-                updateWsStyles(d, ovZoom);
+                if (styleChanged) updateWsStyles(d, ovZoom);
             }
             slideCommitChanges();
         }
@@ -1469,9 +1526,12 @@ int l_overviewDrag(lua_State *L) {
             for (int i = 0; i < ovDisplayCount; i++) {
                 OvDisplayView *d = &ovDisplays[i];
                 bool here = (i == displayIdx);
+                int nextDropWs = here ? dropWs : -1;
+                int nextDropShelf = here ? dropShelf : -1;
+                bool styleChanged = (d->dragWid != targetWid || d->dropWs != nextDropWs || d->dropShelf != nextDropShelf);
                 d->dragWid = targetWid;
-                d->dropWs = here ? dropWs : -1;
-                d->dropShelf = here ? dropShelf : -1;
+                d->dropWs = nextDropWs;
+                d->dropShelf = nextDropShelf;
                 if (d->dragLayer) {
                     if (!here) {
                         d->dragLayer.hidden = YES;
@@ -1491,10 +1551,15 @@ int l_overviewDrag(lua_State *L) {
                             card.borderWidth = 2.0;
                             CGColorRelease(activeCol);
                             [d->dragLayer addSublayer:card];
+                            CGFloat cr = fmin(r, fmin(frame.size.width, frame.size.height) * 0.5);
+                            CGPathRef sp = CGPathCreateWithRoundedRect(
+                                CGRectMake(0, 0, frame.size.width, frame.size.height), cr, cr, NULL);
+                            d->dragLayer.shadowPath = sp;
+                            CGPathRelease(sp);
                         }
                     }
                 }
-                updateWsStyles(d, ovZoom);
+                if (styleChanged) updateWsStyles(d, ovZoom);
             }
             slideCommitChanges();
         }

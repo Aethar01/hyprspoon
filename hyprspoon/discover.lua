@@ -47,12 +47,25 @@ local eventWindows = {}
 local BSP_DIRTY_FOR = 3
 
 local function markDirty(win)
+    if S.tilingEnabled == false then return end
     local pid, id = win and win:pid(), win and win:id()
     if pid and id then
         eventWindows[pid] = eventWindows[pid] or {}
         eventWindows[pid][id] = win
         dirtyPids[pid] = hs.timer.secondsSinceEpoch() + BSP_DIRTY_FOR
         if M.observe then M.observe() end
+    end
+end
+
+local function forget(id)
+    if not id then return end
+    nativeWindows[id] = nil
+    if S.nativeBackground then S.nativeBackground[id] = nil end
+    local pid = Util.pidByID and Util.pidByID[id]
+    if pid and eventWindows[pid] then
+        eventWindows[pid][id] = nil
+    else
+        for _, recent in pairs(eventWindows) do recent[id] = nil end
     end
 end
 
@@ -70,13 +83,28 @@ S.nativeBackground = {}
 local function appWindows(pid, app)
     local ok, windows = pcall(function() return app:allWindows() end)
     if not ok or not windows or #windows == 0 then return nil end
-    local out = {}
+    local out, verified = {}, {}
     for _, win in ipairs(windows) do
-        if win:id() and win:isStandard() and win:isVisible() and not Util.isPictureInPicture(win) then
+        local id = win:id()
+        if id and win:isStandard() and win:isVisible() and not Util.isPictureInPicture(win) then
             out[#out + 1] = win
+            verified[id] = true
         end
     end
-    return out
+    return out, verified
+end
+
+local function statesEqual(a, b)
+    if a == b then return true end
+    if not a or not b then return false end
+    local countA = 0
+    for id, state in pairs(a) do
+        countA = countA + 1
+        if b[id] ~= state then return false end
+    end
+    local countB = 0
+    for _ in pairs(b) do countB = countB + 1 end
+    return countA == countB
 end
 
 local function stateSignature(states)
@@ -113,10 +141,16 @@ local function requestSnapshot(frames)
         snapshotPending = false
         if not result then return end
         local changed = snapshot == nil
-        for pid, states in pairs(result or {}) do
-            if stateSignature(states) ~= stateSignature(snapshot and snapshot[pid]) then changed = true end
+        if not changed then
+            for pid, states in pairs(result) do
+                if not statesEqual(states, snapshot[pid]) then changed = true break end
+            end
         end
-        for pid in pairs(snapshot or {}) do if not (result or {})[pid] then changed = true end end
+        if not changed then
+            for pid in pairs(snapshot) do
+                if not result[pid] then changed = true break end
+            end
+        end
         snapshot = result
         -- A normal coalesced pass is safe during Space arrivals. It does not
         -- lay out the old filter list synchronously inside an arrival event.
@@ -187,7 +221,7 @@ local function withRecentlyChangedApps(windows)
             local changed = not cached or cached.signature ~= signature
             if changed or (dirtyPids[pid] and now - cached.time >= BSP_APP_CACHE_TTL) then
                 -- Empty/failed AXWindows is uncertainty, not evidence of closure.
-                local listed = appWindows(pid, app)
+                local listed, verified = appWindows(pid, app)
                 local wins, included = {}, {}
                 for _, win in ipairs(listed or filtered[pid] or {}) do
                     local id = win:id()
@@ -205,7 +239,8 @@ local function withRecentlyChangedApps(windows)
                 for _, win in ipairs(wins) do
                     local id = win:id()
                     if id and (not states or states[id] == "shown" or states[id] == "unknown")
-                       and win:isStandard() and win:isVisible() and not win:isMinimized() then
+                       and ((verified and verified[id]) or (win:isStandard() and win:isVisible()))
+                       and not win:isMinimized() then
                         nativeWindows[id] = { pid = pid, title = win:title() }
                         local titles = frames and frames.tabButtons and frames.tabButtons(pid, id) or {}
                         cached.shown[#cached.shown + 1] = { id = id, pid = pid, win = win,
@@ -258,7 +293,13 @@ local function withRecentlyChangedApps(windows)
                 end
             end
             for id, d in pairs(nativeWindows) do
-                if d.pid == pid and states and not states[id] then nativeWindows[id] = nil end
+                if d.pid == pid then
+                    if states and not states[id] then
+                        nativeWindows[id] = nil
+                    elseif not states and not cached.failed and not seen[id] then
+                        nativeWindows[id] = nil
+                    end
+                end
             end
         elseif not app then
             local states = snapshot and snapshot[pid]
@@ -280,6 +321,17 @@ local function withRecentlyChangedApps(windows)
                 for id, d in pairs(nativeWindows) do if d.pid == pid then nativeWindows[id] = nil end end
             end
         end
+    end
+    -- Sweep apps that closed all their windows and dropped out of `pids`,
+    -- so appCache doesn't keep closed hs.window userdata alive indefinitely.
+    for pid in pairs(appCache) do
+        if not pids[pid] and not (snapshot and snapshot[pid] and next(snapshot[pid])) then
+            appCache[pid] = nil
+            repairBackoff[pid] = nil
+        end
+    end
+    for pid in pairs(repairBackoff) do
+        if not pids[pid] and not appCache[pid] then repairBackoff[pid] = nil end
     end
     -- Util.managedWindows adds the shown native windows the filter misses,
     -- so its cached list is stale once that set changes. A tab coming to
@@ -463,11 +515,13 @@ local function windowsByScreen(onlyUUID)
         ::continue::
     end
 
-    -- Stable order for initial tree construction.
+    -- Stable order for initial tree construction (cache IDs to avoid O(N log N) bridge calls).
     for _, list in pairs(byScreen) do
-        table.sort(list, function(a, b)
-            return (a:id() or 0) < (b:id() or 0)
-        end)
+        if #list > 1 then
+            local idOf = {}
+            for _, w in ipairs(list) do idOf[w] = w:id() or 0 end
+            table.sort(list, function(a, b) return idOf[a] < idOf[b] end)
+        end
     end
 
     for id, d in pairs(S.nativeBackground) do
@@ -493,6 +547,7 @@ local function stop()
     eventWindows = {}
     appCache = {}
     repairBackoff = {}
+    for k in pairs(nativeWindows) do nativeWindows[k] = nil end
     S.nativeBackground = {}
     S.nativeShown = {}
     S.ghosts = {}
@@ -604,6 +659,7 @@ M.stop = stop
 M.layoutChecks = layoutChecks
 M.cancelLayoutCheck = cancelLayoutCheck
 M.markDirty = markDirty
+M.forget = forget
 M.windowInfoFor = windowInfoFor
 M.windowsByScreen = windowsByScreen
 

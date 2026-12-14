@@ -48,34 +48,48 @@ local function older(kind)
     return { duration = cfg.tiling and cfg.tiling.animationDuration }
 end
 
+local cacheCfg = false
+local cache = {}
+
 -- How `kind` moves: { curve = "spring" or "ease", duration =, mass =,
 -- stiffness =, damping = }.
 function M.get(kind)
+    if cacheCfg ~= S.cfg then
+        cacheCfg = S.cfg
+        cache = {}
+    end
+    local hit = cache[kind]
+    if hit then return hit end
     local a = S.cfg and type(S.cfg.animations) == "table" and S.cfg.animations or {}
-    local own = function(name) return type(a[name]) == "table" and a[name] or {} end
-    local chain = { own(kind) }
-    if kind == "fadeIn" then chain[#chain + 1] = own("windows") end
-    chain[#chain + 1] = a
-    chain[#chain + 1] = older(kind)
+    local ownKind = type(a[kind]) == "table" and a[kind] or nil
+    local ownWin = kind == "fadeIn" and type(a.windows) == "table" and a.windows or nil
+    local old = older(kind)
     local out = {}
     for _, field in ipairs(FIELDS) do
-        for _, t in ipairs(chain) do
-            local v = t[field]
-            if v ~= nil then
-                if valid(field, v) then
-                    out[field] = v
+        local v
+        for step = 1, 4 do
+            local t
+            if step == 1 then t = ownKind
+            elseif step == 2 then t = ownWin
+            elseif step == 3 then t = a
+            else t = old end
+            local cand = t and t[field]
+            if cand ~= nil then
+                if valid(field, cand) then
+                    v = cand
                     break
                 end
-                local key = kind .. "." .. field .. "=" .. tostring(v)
+                local key = kind .. "." .. field .. "=" .. tostring(cand)
                 if not warned[key] then
                     warned[key] = true
                     print(string.format("hyprspoon: animations: ignoring %s = %s for %s",
-                        field, tostring(v), kind))
+                        field, tostring(cand), kind))
                 end
             end
         end
-        if out[field] == nil then out[field] = DEFAULTS[kind][field] end
+        out[field] = v ~= nil and v or DEFAULTS[kind][field]
     end
+    cache[kind] = out
     return out
 end
 

@@ -51,14 +51,18 @@ local function onShow()
     if suspended then return ids, opacity end
     for _, win in ipairs(Util.managedWindows()) do
         local id = win:id()
-        if opacity and id then opacity[id] = tonumber(Util.rulesFor(win).opacity) end
+        local rule = nil
+        if opacity and id then
+            rule = Util.rulesFor(win)
+            opacity[id] = tonumber(rule.opacity)
+        end
         -- Native full screen, Split View too (border.m also hides those
         -- rings, for windows whose events haven't come yet), and windows
         -- with a `noborder` rule.
         if id and not S.fullscreen[id] and not Spaces.isHidden(id) and not Scroll.isAway(id)
            and not Tree.behindMaximized(id)
            and not Tree.filling(id)
-           and (barred[id] or (S.cfg.border and not Util.rulesFor(win, true).noborder)) then
+           and (barred[id] or (S.cfg.border and not (rule or Util.rulesFor(win, true)).noborder)) then
             ids[#ids + 1] = id
         end
     end
@@ -129,6 +133,10 @@ end
 
 -- Window `id` went away, was parked or went full screen.
 function M.forget(id)
+    if id and barred[id] then
+        barred[id] = nil
+        if native and native.bar then native.bar(id, nil) end
+    end
     if native and native.active() == id then M.hide() end
     M.sync()
 end

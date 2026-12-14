@@ -80,16 +80,35 @@ function M.of(key)
     return fromOptions(S.cfg and S.cfg.layout) or "bsp"
 end
 
+local configuredCfg = nil
+local configuredInCfg = {}
+
 -- Whether the options, or a choice kept from before a reload, put any
 -- workspace in layout `name` (the scroll wheel and swipe taps are only
 -- started for scrolling that's in use).
 function M.configured(name)
-    if fromOptions(S.cfg and S.cfg.layout) == name then return true end
-    for _, saved in pairs(S.layouts or {}) do
-        if M.known(saved) == name then return true end
+    if configuredCfg ~= S.cfg then
+        configuredCfg = S.cfg
+        configuredInCfg = {}
     end
-    for _, e in pairs(S.cfg and S.cfg.workspaces or {}) do
-        if type(e) == "table" and fromOptions(e.layout) == name then return true end
+    local inCfg = configuredInCfg[name]
+    if inCfg == nil then
+        inCfg = fromOptions(S.cfg and S.cfg.layout) == name
+        if not inCfg then
+            for _, e in pairs(S.cfg and S.cfg.workspaces or {}) do
+                if type(e) == "table" and fromOptions(e.layout) == name then
+                    inCfg = true
+                    break
+                end
+            end
+        end
+        configuredInCfg[name] = inCfg
+    end
+    if inCfg then return true end
+    local layouts = S.layouts
+    if not layouts or next(layouts) == nil then return false end
+    for _, saved in pairs(layouts) do
+        if M.known(saved) == name then return true end
     end
     return false
 end

@@ -451,9 +451,19 @@ local function wallpaperPathFor(screen)
 end
 
 local wallpapersLua = {} -- path -> hs.image or false
+local wallpapersLuaCount = 0
 local function wallpaperImageFor(path)
     if not path or not (hs and hs.image and hs.image.imageFromPath) then return nil end
-    if wallpapersLua[path] == nil then wallpapersLua[path] = hs.image.imageFromPath(path) or false end
+    if wallpapersLua[path] == nil then
+        -- Bound cached full-resolution wallpaper bitmaps so dynamic/rotating
+        -- wallpapers cannot accumulate tens of megabytes each indefinitely.
+        if wallpapersLuaCount >= 4 then
+            wallpapersLua = {}
+            wallpapersLuaCount = 0
+        end
+        wallpapersLua[path] = hs.image.imageFromPath(path) or false
+        wallpapersLuaCount = wallpapersLuaCount + 1
+    end
     return wallpapersLua[path] or nil
 end
 
@@ -917,6 +927,18 @@ local function buildNativeUpdateSpec(m, animate)
     }
 end
 
+local function layoutForDisplay(d, cfg)
+    local key = tostring(d.scrollY)
+    for i, ws in ipairs(d.workspaces) do
+        if ws.panX and ws.panX ~= 0 then key = key .. "|" .. i .. ":" .. tostring(ws.panX) end
+    end
+    if d._layoutKey ~= key or not d._layout then
+        d._layout = M.computeLayout(d.frame, d.workspaces, cfg, { scrollY = d.scrollY })
+        d._layoutKey = key
+    end
+    return d._layout
+end
+
 -- Pure-Lua hs.canvas fallback renderer for niri mode (used when slide.so isn't
 -- built or lacks overviewOpen). Draws the exact same geometry via computeLayout.
 local function renderNiriCanvas(m)
@@ -924,8 +946,10 @@ local function renderNiriCanvas(m)
     local backdropColor = colorTable(cfg.backdropColor)
     local activeColor = S.cfg.border and colorTable(S.cfg.border.active) or { hex = "#6c99ba" }
     local dropColor = (S.cfg.tiling and S.cfg.tiling.dropColor) or { red = 0.35, green = 0.6, blue = 1 }
+    local seen = {}
 
     for di, d in ipairs(m.displays) do
+        seen[d.uuid] = true
         local canvas = canvases[d.uuid]
         if not canvas then
             canvas = hs.canvas.new(d.frame)
@@ -933,7 +957,7 @@ local function renderNiriCanvas(m)
             canvas:behavior({ "canJoinAllSpaces", "stationary" })
             canvases[d.uuid] = canvas
         end
-        local layout = M.computeLayout(d.frame, d.workspaces, cfg, { scrollY = d.scrollY })
+        local layout = layoutForDisplay(d, cfg)
         local elems = {
             {
                 type = "rectangle", action = "fill",
@@ -1111,6 +1135,12 @@ local function renderNiriCanvas(m)
         canvas:replaceElements(table.unpack(elems))
         canvas:show()
     end
+    for uuid, canvas in pairs(canvases) do
+        if not seen[uuid] then
+            canvas:delete()
+            canvases[uuid] = nil
+        end
+    end
 end
 
 local function pushUpdate(animate)
@@ -1146,6 +1176,8 @@ local function teardownImmediate()
     if inputTap then inputTap:stop() inputTap = nil end
     for _, canvas in pairs(canvases) do canvas:delete() end
     canvases, gridTargets = {}, {}
+    wallpapersLua, wallpapersLuaCount = {}, 0
+    icons = {}
     if usingNative then
         local mod = nativeOverview()
         if mod then mod.overviewStop() end
@@ -1272,7 +1304,7 @@ end
 local function hitAtPoint(pt)
     local di, d = displayAtPoint(pt)
     if not di then return nil end
-    local layout = M.computeLayout(d.frame, d.workspaces, model.cfg, { scrollY = d.scrollY })
+    local layout = layoutForDisplay(d, model.cfg)
     local hit = M.hitTest(layout, pt.x - d.frame.x, pt.y - d.frame.y, d.shelfLayout)
     return di, d, hit, layout
 end
@@ -1290,6 +1322,7 @@ local function closeWindowEntry(di, wsIdx, entry)
     ws.empty = #ws.windows == 0
     if d.selectedWin == entry.id then d.selectedWin = defaultWindowFor(ws, model.focusRank) end
     if d.hoveredWin == entry.id then d.hoveredWin, d.hoveredWs = nil, nil end
+    d._layout, d._layoutKey = nil, nil
     if usingNative then
         local mod = nativeOverview()
         if mod then mod.overviewOpen(buildNativeOpenSpec(model, false)) end

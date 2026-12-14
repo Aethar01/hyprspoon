@@ -236,8 +236,14 @@ static int number(CFDictionaryRef info, CFStringRef key, CFNumberType type, void
 // whose dialogs are real.
 static bool isNotificationCenter(pid_t pid) {
     if (pid <= 0) return false;
+    static pid_t cachedPid = 0;
+    static bool cachedResult = false;
+    if (pid == cachedPid) return cachedResult;
     char path[PROC_PIDPATHINFO_MAXSIZE];
-    return proc_pidpath(pid, path, sizeof path) > 0 && strstr(path, "/NotificationCenter.app/") != NULL;
+    bool result = proc_pidpath(pid, path, sizeof path) > 0 && strstr(path, "/NotificationCenter.app/") != NULL;
+    cachedPid = pid;
+    cachedResult = result;
+    return result;
 }
 
 // Whether `bounds` spans the whole display under `p`.

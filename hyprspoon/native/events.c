@@ -254,6 +254,7 @@ static void stop(void) {
     }
     luaCallbackClear(&onMoved);
     pendingCount = 0;
+    watchedCount = 0;
     muted = 0;
     filtering = false;
 }

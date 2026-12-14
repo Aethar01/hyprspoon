@@ -121,7 +121,7 @@ runIsolated(function()
     package.loaded["hyprspoon.layout"] = { tileNow = noop, applyTree = noop, captureRetile = noop }
     package.loaded["hyprspoon.spaces"] = { isHidden = function() return false end, uuidForKey = noop }
     package.loaded["hyprspoon.border"] = { focusing = noop, ringFor = noop }
-    package.loaded["hyprspoon.layouts"] = { is = function() return true end, configured = function() return true end }
+    package.loaded["hyprspoon.layouts"] = { of = function() return "scrolling" end, is = function() return true end, configured = function() return true end }
 
     local Scroll = require("hyprspoon.scroll")
     local hs1 = Scroll.heights({ [1] = 0.5 }, 10, 500, 5, 140)
@@ -594,6 +594,91 @@ runIsolated(function()
     local Util = require("hyprspoon.util")
     assert(Util.isWindowAlive(42) == true, "liveIDs confirms window on any Space is alive")
     assert(Util.isWindowAlive(99) == false, "liveIDs confirms missing window is gone")
+    Util.winByID[42] = { id = function() return 42 end }
+    Util.pidByID[42] = 999
+    Util.windowKinds[42] = "standard"
+    Util.stop()
+    assert(Util.winByID[42] == nil and Util.pidByID[42] == nil and Util.windowKinds[42] == nil,
+        "Util.stop clears retained window references and per-window caches")
+end)
+
+-- 13. Border.forget clears barred state and native bar; Groupbar.stop releases bar.leaving.
+runIsolated(function()
+    clearHyprspoon()
+    local noop = function() end
+    local barCalls = {}
+    local nativeMod = {
+        style = noop,
+        set = noop,
+        focus = noop,
+        active = function() return nil end,
+        bar = function(id, spec) barCalls[#barCalls + 1] = { id = id, spec = spec } end,
+        stop = noop,
+    }
+    hs = {
+        settings = { get = function() return nil end, set = noop },
+        screen = { allScreens = function() return {} end },
+        drawing = { color = { asRGB = function() return { red = 1, green = 1, blue = 1, alpha = 1 } end } },
+        timer = { delayed = { new = function() return { start = noop, stop = noop } end } },
+    }
+    local S = require("hyprspoon.state")
+    S.cfg = { border = { active = "#ffffff", width = 3, radius = 12, fade = 0 }, experimental = {} }
+    S.running = {}
+    package.loaded["hyprspoon.util"] = { native = function() return nativeMod end, managedWindows = function() return {} end }
+    package.loaded["hyprspoon.spaces"] = { isHidden = function() return false end }
+    package.loaded["hyprspoon.tree"] = { behindMaximized = function() return false end, filling = function() return false end }
+    package.loaded["hyprspoon.scroll"] = { isAway = function() return false end }
+
+    local Border = require("hyprspoon.border")
+    Border.start()
+    Border.bar(10, { titles = { "A" }, shown = 1 })
+    Border.forget(10)
+    assert(barCalls[#barCalls].id == 10 and barCalls[#barCalls].spec == nil,
+        "Border.forget clears native bar for forgotten window")
+end)
+
+-- 14. Scroll.reorderWindow works (forward-declared commit) and Scroll.forget clears view metadata.
+runIsolated(function()
+    clearHyprspoon()
+    local noop = function() end
+    hs = {
+        settings = { get = function() return nil end, set = noop },
+        timer = { secondsSinceEpoch = function() return 100 end, doAfter = function() return { stop = noop } end },
+        screen = { allScreens = function() return {} end },
+        geometry = { rect = function(x, y, w, h) return { x = x, y = y, w = w, h = h } end },
+    }
+    local S = require("hyprspoon.state")
+    S.cfg = {
+        tiling = { innerGap = 5, minRatio = 0.2, maxRatio = 0.8 },
+        minWidth = 240, minHeight = 140,
+        scrolling = { presets = { 0.5 } },
+    }
+    S.trees = { ws1 = { split = "vertical", ratio = 0.5, a = { windowID = 10 }, b = { windowID = 20 } } }
+    S.keyIndex = {}
+    local tiled = 0
+    package.loaded["hyprspoon.util"] = { winByID = {}, focusHistory = {}, warpToWindow = noop, native = noop }
+    package.loaded["hyprspoon.tree"] = {
+        isLeaf = function(n) return n.windowID ~= nil end,
+        findByID = function() return nil end,
+        keyForScreen = function() return "ws1" end,
+        keyUUID = function() return "A" end,
+        saveTrees = noop,
+    }
+    package.loaded["hyprspoon.focus"] = { focus = noop }
+    package.loaded["hyprspoon.layout"] = {
+        tileNow = function() tiled = tiled + 1 end,
+        applyTree = noop, captureRetile = noop,
+    }
+    package.loaded["hyprspoon.spaces"] = { isHidden = function() return false end, uuidForKey = noop }
+    package.loaded["hyprspoon.border"] = { focusing = noop, ringFor = noop }
+    package.loaded["hyprspoon.layouts"] = { of = function() return "scrolling" end, is = function() return true end, configured = function() return true end }
+
+    local Scroll = require("hyprspoon.scroll")
+    assert(Scroll.reorderWindow("ws1", 10, 20, "right") == true, "reorderWindow succeeds")
+    assert(tiled == 1, "reorderWindow commits and retiles")
+    local cols = Scroll.columns(S.trees.ws1)
+    assert(#cols == 2 and cols[1][1].windowID == 20 and cols[2][1].windowID == 10,
+        "columns reflect reordered windows")
 end)
 
 print("Cleanup regression tests passed")

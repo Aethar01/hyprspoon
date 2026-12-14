@@ -445,6 +445,12 @@ function M.stop()
     Border.stop()
     Hooks.stop()
     Tree.stop() -- last: flushes a pending save after the layout has stopped
+    S.windowInfo = {}
+    S.fullscreen = {}
+    S.offSpace = {}
+    S.applied = {}
+    S.floatingFrames = {}
+    S.slots = {}
     S.running = {}
 end
 
@@ -550,7 +556,10 @@ function M:start(opts)
         hs.window.filter.windowAllowed,
         hs.window.filter.windowRejected,
         hs.window.filter.windowMoved,
-    }, Focus.invalidateWindowCache)
+    }, function()
+        if Focus.invalidatePipCache then Focus.invalidatePipCache() end
+        Focus.invalidateWindowCache()
+    end)
     S.running.pipFilter = pipFilter
 
     -- Track the last focused leaf so a newly-created window splits next to it.
@@ -602,26 +611,28 @@ function M:start(opts)
     filter:subscribe(hs.window.filter.windowUnfocused, function(win)
         Border.unfocused(win)
     end)
-    if hs.window.filter.windowTitleChanged then
+    if hs.window.filter.windowTitleChanged and S.cfg.group and S.cfg.group.bar then
         filter:subscribe(hs.window.filter.windowTitleChanged, Groupbar.titleChanged)
     end
 
     -- A window moved or resized (each step of our own animations too).
     local function onWindowMoved(win)
         local id = win and win:id()
+        local now = hs.timer.secondsSinceEpoch()
         -- A parked window that its app moved back into view.
         if id and Spaces.isHidden(id) then
-            if hs.timer.secondsSinceEpoch() > S.settleUntil then Spaces.place(win, true) end
+            if now > S.settleUntil then Spaces.place(win, true) end
             return
         end
         -- Our own layout moves echo back here; only other moves (e.g. to
         -- another display) can change which screen a window is on.
-        if id and hs.timer.secondsSinceEpoch() > S.settleUntil then
+        local settled = now > S.settleUntil
+        if id and settled then
             S.windowInfo[id] = nil
             S.applied[id] = nil
         end
         Focus.invalidateWindowCache()
-        Float.raiseFloating()
+        if settled then Float.raiseFloating() end
         Resize.onWindowMoved(win)
     end
 
@@ -675,8 +686,10 @@ function M:start(opts)
         end
         Spaces.forget(id)
         Float.forgetFloat(id)
+        if Discover.forget then Discover.forget(id) end
         if Layout.forget then Layout.forget(id) end
         if Scroll.forget then Scroll.forget(id) end
+        if Slide.forgetWindow then Slide.forgetWindow(id) end
         if Actions.forget then Actions.forget(id) end
         Util.windowKinds[id] = nil
         Util.windowRules[id] = nil
@@ -698,8 +711,26 @@ function M:start(opts)
         if timer then destroyTimers[timer] = true end
     end
 
+    -- Bounded retries for windows that report windowDestroyed while still live
+    -- in WindowServer (e.g. Electron/browsers taking >250ms to tear down).
+    local DESTROY_RETRY_DELAYS = { 0.25, 0.75, 2.0 }
+    local function scheduleDestroyCheck(id, step)
+        local delay = DESTROY_RETRY_DELAYS[step]
+        if not delay then return end
+        local timer
+        timer = hs.timer.doAfter(delay, function()
+            destroyTimers[timer] = nil
+            if not Util.isWindowAlive(id) then
+                forgetWindow(id)
+                Layout.scheduleRetile(false)
+            elseif step < #DESTROY_RETRY_DELAYS then
+                scheduleDestroyCheck(id, step + 1)
+            end
+        end)
+        if timer then destroyTimers[timer] = true end
+    end
+
     filter:subscribe(hs.window.filter.windowDestroyed, function(win)
-        Util.forgetManagedWindows()
         local id = win and win:id()
         if not id then return end
         if Util.isWindowAlive and Util.isWindowAlive(id) then
@@ -710,15 +741,7 @@ function M:start(opts)
             -- and clear any spurious offSpace from Window:destroyed().
             Util.dlog("windowDestroyed id=%s still live in WindowServer; deferring", tostring(id))
             S.offSpace[id] = nil
-            local timer
-            timer = hs.timer.doAfter(0.25, function()
-                destroyTimers[timer] = nil
-                if not Util.isWindowAlive(id) then
-                    forgetWindow(id)
-                    Layout.scheduleRetile(false)
-                end
-            end)
-            if timer then destroyTimers[timer] = true end
+            scheduleDestroyCheck(id, 1)
             return
         end
         forgetWindow(id)

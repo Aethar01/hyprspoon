@@ -32,6 +32,20 @@ local function saveFloats()
     hs.settings.set(FLOATS_KEY, { boot = Tree.bootTime, entries = savedFloats, placed = placedFloats })
 end
 
+local function pruneFloats(live)
+    if not live then return end
+    local changed = false
+    for k in pairs(savedFloats) do
+        local id = tonumber(k)
+        if id and not live[id] then savedFloats[k], changed = nil, true end
+    end
+    for k in pairs(placedFloats) do
+        local id = tonumber(k)
+        if id and not live[id] then placedFloats[k], changed = nil, true end
+    end
+    if changed then saveFloats() end
+end
+
 local function appName(win)
     local app = win:application()
     return app and app:name() or ""
@@ -53,9 +67,9 @@ local function forgetFloat(id)
     end
 end
 
-local function hasFloating()
-    for _, float in pairs(S.autoFloat) do
-        if float then return true end
+local function hasVisibleFloating()
+    for id, float in pairs(S.autoFloat) do
+        if float and not Spaces.isHidden(id) then return true end
     end
     return false
 end
@@ -153,10 +167,13 @@ end
 -- focused window's own app are left where the app ordered them; otherwise
 -- they would take focus straight back from their parent.
 local function raiseFloatingNow()
-    if not S.running.windowFilter or not hasFloating() then return end
+    if not S.running.windowFilter or not hasVisibleFloating() then return end
     local focusedID = S.ffmFocusedID
-    local focused = focusedID and Util.winByID[focusedID]
-    local focusedPid = focused and focused:id() == focusedID and focused:pid()
+    local focusedPid = focusedID and Util.pidByID and Util.pidByID[focusedID]
+    if not focusedPid and focusedID then
+        local focused = Util.winByID[focusedID]
+        focusedPid = focused and focused:id() == focusedID and focused:pid()
+    end
     local focusedFloat = nil
     for _, win in ipairs(Util.managedWindows()) do
         local id = win:id()
@@ -164,8 +181,9 @@ local function raiseFloatingNow()
             -- The focused float goes last so it stays on top of the others.
             if id == focusedID then
                 focusedFloat = win
-            elseif win:pid() ~= focusedPid then
-                win:raise()
+            else
+                local pid = (Util.pidByID and Util.pidByID[id]) or win:pid()
+                if pid ~= focusedPid then win:raise() end
             end
         end
     end
@@ -178,7 +196,7 @@ end
 local raiseSoon = hs.timer.delayed.new(0.03, raiseFloatingNow)
 local raiseLater = hs.timer.delayed.new(0.25, raiseFloatingNow)
 local function raiseFloating()
-    if not hasFloating() then
+    if not hasVisibleFloating() then
         raiseSoon:stop()
         raiseLater:stop()
         return
@@ -194,6 +212,7 @@ local function stop()
 end
 
 M.stop = stop
+M.pruneFloats = pruneFloats
 M.rememberFloat = rememberFloat
 M.forgetFloat = forgetFloat
 M.shouldFloat = shouldFloat

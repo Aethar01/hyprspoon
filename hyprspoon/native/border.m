@@ -469,12 +469,27 @@ static CGPoint marginFor(Ring *ring) {
 // The bar's tabs and titles for the target's current size (inside a
 // transaction). The shown tab is in the ring's colour; any fade under way
 // carries on, as only its model value is set here.
+static void trimBarLayers(Ring *ring, int keep) {
+    while ((int)ring->tabLayers.count > keep) {
+        CALayer *fill = ring->tabLayers.lastObject;
+        [fill removeAllAnimations];
+        [fill removeFromSuperlayer];
+        [ring->tabLayers removeLastObject];
+        CATextLayer *label = ring->labels.lastObject;
+        [label removeAllAnimations];
+        [label removeFromSuperlayer];
+        [ring->labels removeLastObject];
+    }
+}
+
 static void layoutBar(Ring *ring) {
     Bar *bar = barFor(ring->target);
     int count = bar ? (int)bar->titles.count : 0;
     ring->bar.hidden = count == 0;
     if (!count) {
         ring->shownFill = nil;
+        ring->bar.mask = nil;
+        trimBarLayers(ring, 0);
         return;
     }
     while ((int)ring->tabLayers.count < count) {
@@ -488,9 +503,10 @@ static void layoutBar(Ring *ring) {
         [ring->bar addSublayer:fill];
         [ring->bar addSublayer:label];
     }
-    for (int i = 0; i < (int)ring->tabLayers.count; i++) {
-        ((CALayer *)ring->tabLayers[i]).hidden = i >= count;
-        ((CALayer *)ring->labels[i]).hidden = i >= count;
+    trimBarLayers(ring, count);
+    for (int i = 0; i < count; i++) {
+        ((CALayer *)ring->tabLayers[i]).hidden = NO;
+        ((CALayer *)ring->labels[i]).hidden = NO;
     }
     CGRect area = barRect(bar, ring->bounds.size);
     ring->bar.frame = CGRectOffset(area, ring->margin.x, ring->margin.y);
@@ -584,12 +600,15 @@ static void layout(Ring *ring) {
 
 // The window's corner radius as WindowServer has it, so the ring's inside
 // follows the window's corners exactly; else the configured radius.
+// Queried on listCid when available so it never waits behind drawCid's CA
+// transactions.
 static CGFloat cornerRadius(uint32_t wid) {
     CGFloat radius = 0;
     if (SLSWindowQueryWindows && SLSWindowQueryResultCopyWindows && SLSWindowIteratorAdvance
         && SLSWindowIteratorGetCornerRadii) {
+        int queryCid = listCid ? listCid : drawCid;
         CFArrayRef list = slWindowList(wid);
-        CFTypeRef query = SLSWindowQueryWindows(drawCid, list, 0);
+        CFTypeRef query = SLSWindowQueryWindows(queryCid, list, 0);
         CFTypeRef iterator = query ? SLSWindowQueryResultCopyWindows(query) : NULL;
         if (iterator && SLSWindowIteratorAdvance(iterator)) {
             CFArrayRef radii = SLSWindowIteratorGetCornerRadii(iterator);
@@ -703,13 +722,28 @@ static bool makeWindow(Ring *ring) {
 
 // Native full screen: the window covers its display, with nowhere to draw.
 // Not so in Split View or below a camera housing: the ring's Space tells
-// those (fullSpace).
-static bool fillsDisplay(CGRect bounds) {
+// those (fullSpace). Active display bounds are cached briefly on the border
+// queue to avoid querying CoreGraphics on every move/resize frame.
+static CGRect cachedDisplayBounds[16];
+static uint32_t cachedDisplayCount = 0;
+static double cachedDisplayAt = -10.0;
+
+static void refreshDisplayBounds(void) {
+    double t = now();
+    if (t - cachedDisplayAt < 1.0 && cachedDisplayCount > 0) return;
     CGDirectDisplayID displays[16];
     uint32_t count = 0;
-    if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess) return false;
-    for (uint32_t i = 0; i < count; i++) {
-        if (CGRectEqualToRect(CGRectIntegral(bounds), CGDisplayBounds(displays[i]))) return true;
+    if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess) return;
+    for (uint32_t i = 0; i < count; i++) cachedDisplayBounds[i] = CGDisplayBounds(displays[i]);
+    cachedDisplayCount = count;
+    cachedDisplayAt = t;
+}
+
+static bool fillsDisplay(CGRect bounds) {
+    refreshDisplayBounds();
+    CGRect integral = CGRectIntegral(bounds);
+    for (uint32_t i = 0; i < cachedDisplayCount; i++) {
+        if (CGRectEqualToRect(integral, cachedDisplayBounds[i])) return true;
     }
     return false;
 }
@@ -819,6 +853,24 @@ static void restackAll(void) {
     CFRelease(t);
 }
 
+#define IDLE_RING_POOL 8
+
+static void releaseRingWindow(Ring *ring) {
+    SLSReleaseWindow(drawCid, ring->wid);
+    if ([ring->context respondsToSelector:@selector(invalidate)]) {
+        [ring->context performSelector:@selector(invalidate)];
+    }
+    [ring->mask release];
+    [ring->tabLayers release];
+    [ring->barMask release];
+    [ring->labels release];
+    [ring->bar release];
+    [ring->layer release];
+    [ring->content release];
+    [ring->root release];
+    [ring->context release];
+}
+
 static void freeRing(Ring *ring) {
     if (ring->shown) {
         CFTypeRef t = SLSTransactionCreate(drawCid);
@@ -828,10 +880,66 @@ static void freeRing(Ring *ring) {
             CFRelease(t);
         }
     }
+    if (ring->tabLayers.count > 0 || ring->content.mask || ring->bar.mask) {
+        beginChanges();
+        ring->content.mask = nil;
+        ring->bar.mask = nil;
+        ring->bar.hidden = YES;
+        ring->shownFill = nil;
+        trimBarLayers(ring, 0);
+        commitChanges();
+    }
+    if (ring->mask) {
+        [ring->mask release];
+        ring->mask = nil;
+    }
+    if (ring->barMask) {
+        [ring->barMask release];
+        ring->barMask = nil;
+    }
+    ring->maskKey = 0;
     ring->target = 0;
     ring->shown = false;
     ring->previewing = false;
     ring->resizing = false;
+}
+
+// Releases excess idle WindowServer ring windows beyond IDLE_RING_POOL and
+// compacts rings[] so ringCount shrinks back down after peak window counts.
+static void trimIdleRings(void) {
+    int idle = 0;
+    for (int i = 0; i < ringCount; i++) {
+        if (!rings[i].target) idle++;
+    }
+    if (idle <= IDLE_RING_POOL) return;
+    int toDrop = idle - IDLE_RING_POOL;
+    bool drop[MAX_RINGS] = { false };
+    for (int i = ringCount - 1; i >= 0 && toDrop > 0; i--) {
+        if (!rings[i].target) {
+            drop[i] = true;
+            toDrop--;
+        }
+    }
+    beginChanges();
+    for (int i = 0; i < ringCount; i++) {
+        if (!drop[i]) continue;
+        [rings[i].layer removeAllAnimations];
+        for (CALayer *fill in rings[i].tabLayers) [fill removeAllAnimations];
+        rings[i].content.mask = nil;
+        [rings[i].content removeFromSuperlayer];
+        rings[i].context.layer = nil;
+    }
+    commitChanges();
+    int write = 0;
+    for (int i = 0; i < ringCount; i++) {
+        if (drop[i]) {
+            releaseRingWindow(&rings[i]);
+        } else {
+            if (write != i) rings[write] = rings[i];
+            write++;
+        }
+    }
+    ringCount = write;
 }
 
 static Ring *newRing(uint32_t target) {
@@ -924,10 +1032,11 @@ static bool snapshotTaken = false; // `seen` is this update's
 static struct { uint32_t wid; CGFloat opacity; } opacities[MAX_OPACITIES];
 static int opacityCount = 0;
 
-// Corner radii of windows without rings, asked once each.
+// Corner radii of windows without rings, asked once each (ring-buffer eviction).
 #define MAX_RADII 256
 static struct { uint32_t wid; CGFloat radius; } radii[MAX_RADII];
 static int radiusCount = 0;
+static int radiusCursor = 0;
 
 static CGFloat radiusOf(uint32_t wid) {
     Ring *ring = ringFor(wid);
@@ -935,10 +1044,11 @@ static CGFloat radiusOf(uint32_t wid) {
     for (int i = 0; i < radiusCount; i++) {
         if (radii[i].wid == wid) return radii[i].radius;
     }
-    if (radiusCount == MAX_RADII) radiusCount = 0;
-    radii[radiusCount].wid = wid;
-    radii[radiusCount].radius = cornerRadius(wid);
-    return radii[radiusCount++].radius;
+    int slot = radiusCount < MAX_RADII ? radiusCount++ : radiusCursor;
+    if (radiusCount == MAX_RADII) radiusCursor = (radiusCursor + 1) % MAX_RADII;
+    radii[slot].wid = wid;
+    radii[slot].radius = cornerRadius(wid);
+    return radii[slot].radius;
 }
 
 static bool isRingWindow(uint32_t wid) {
@@ -962,7 +1072,7 @@ static bool isBarCanvas(CGRect bounds) {
 }
 
 typedef struct {
-    CGDirectDisplayID displays[16];
+    CGRect displayBounds[16];
     uint32_t displayCount;
     pid_t self;
 } SnapshotScan;
@@ -972,7 +1082,7 @@ static bool snapshotWindow(const Listed *w, void *context) {
     if (w->alpha <= 0 || w->level >= kCGScreenSaverWindowLevel) return true;
     if (w->pid == scan->self && (w->level > 0 || isRingWindow(w->wid) || isBarCanvas(w->bounds))) return true;
     for (uint32_t d = 0; d < scan->displayCount && w->level > 0; d++) {
-        if (CGRectContainsRect(w->bounds, CGDisplayBounds(scan->displays[d]))) return true;
+        if (CGRectContainsRect(w->bounds, scan->displayBounds[d])) return true;
     }
     if (seenCount == MAX_SEEN) {
         snapshotTruncated = true;
@@ -991,7 +1101,18 @@ static void takeSnapshot(void) {
     snapshotTruncated = false;
     seenCount = 0;
     SnapshotScan scan = { .self = getpid() };
-    if (CGGetActiveDisplayList(16, scan.displays, &scan.displayCount) != kCGErrorSuccess) scan.displayCount = 0;
+    CGDirectDisplayID displays[16];
+    if (CGGetActiveDisplayList(16, displays, &scan.displayCount) != kCGErrorSuccess) {
+        scan.displayCount = 0;
+    } else {
+        for (uint32_t d = 0; d < scan.displayCount; d++) {
+            scan.displayBounds[d] = CGDisplayBounds(displays[d]);
+        }
+        // Keep fillsDisplay()'s cache fresh for free.
+        memcpy(cachedDisplayBounds, scan.displayBounds, sizeof(CGRect) * scan.displayCount);
+        cachedDisplayCount = scan.displayCount;
+        cachedDisplayAt = now();
+    }
     listWindows(snapshotWindow, &scan);
 }
 
@@ -1369,12 +1490,31 @@ static bool overviewCheckRunning = false;
 static atomic_bool overviewCheckQueued = false;
 static int overviewFollowUps = 0; // checks left after the last cue
 
+static pid_t cachedWmPid = 0;
+static pid_t nonWmPids[16];
+static int nonWmCursor = 0;
+
+static bool isWindowManagerPid(pid_t pid) {
+    if (pid <= 0) return false;
+    if (pid == cachedWmPid) return true;
+    for (int i = 0; i < 16; i++) {
+        if (nonWmPids[i] == pid) return false;
+    }
+    char name[32];
+    if (proc_name(pid, name, sizeof(name)) > 0 && strcmp(name, "WindowManager") == 0) {
+        cachedWmPid = pid;
+        return true;
+    }
+    nonWmPids[nonWmCursor] = pid;
+    nonWmCursor = (nonWmCursor + 1) % 16;
+    return false;
+}
+
 static bool findOverview(const Listed *w, void *context) {
     // 19 for Exposé and Mission Control, 17 for Mission Control's
     // thumbnails; its 14 backdrop lingers a second or two after it.
     if (w->level <= 14 || w->alpha <= 0) return true;
-    char name[32];
-    if (proc_name(w->pid, name, sizeof(name)) <= 0 || strcmp(name, "WindowManager") != 0) return true;
+    if (!isWindowManagerPid(w->pid)) return true;
     *(bool *)context = true;
     return false;
 }
@@ -1515,9 +1655,13 @@ static void handleEvent(uint32_t event, uint32_t wid) {
         ring->hidden = false;
         place(ring, true);
         break;
-    case SL_EVENT_WINDOW_CLOSE:
+    case SL_EVENT_WINDOW_CLOSE: {
         freeRing(ring);
+        Bar *bar = barFor(wid);
+        if (bar) freeBar(bar);
+        trimIdleRings();
         break;
+    }
     }
 }
 
@@ -1661,18 +1805,23 @@ static const uint32_t events[] = { SL_EVENT_WINDOW_CLOSE, SL_EVENT_WINDOW_MOVE, 
 // Only what was registered may be removed: SkyLight aborts otherwise.
 static const uint32_t connectionEvents[] = { SL_EVENT_WINDOW_CREATE, SL_EVENT_WINDOW_DESTROY };
 #define CONNECTION_EVENT_COUNT (sizeof(connectionEvents) / sizeof(connectionEvents[0]))
+static bool notifyRegistered[EVENT_COUNT];
 static bool connectionRegistered[CONNECTION_EVENT_COUNT];
 
 static void registerEvents(bool on) {
     for (size_t i = 0; i < EVENT_COUNT; i++) {
-        if (on) SLSRegisterNotifyProc((void *)onWindowEvent, events[i], NULL);
-        else SLSRemoveNotifyProc((void *)onWindowEvent, events[i], NULL);
+        if (on && !notifyRegistered[i]) {
+            notifyRegistered[i] = SLSRegisterNotifyProc((void *)onWindowEvent, events[i], NULL) == kCGErrorSuccess;
+        } else if (!on && notifyRegistered[i]) {
+            SLSRemoveNotifyProc((void *)onWindowEvent, events[i], NULL);
+            notifyRegistered[i] = false;
+        }
     }
     for (size_t i = 0; i < CONNECTION_EVENT_COUNT; i++) {
-        if (on) {
+        if (on && !connectionRegistered[i]) {
             connectionRegistered[i] = SLSRegisterConnectionNotifyProc(mainCid, (void *)onWindowCreatedOrDestroyed,
                 connectionEvents[i], NULL) == kCGErrorSuccess;
-        } else if (connectionRegistered[i]) {
+        } else if (!on && connectionRegistered[i]) {
             SLSRemoveConnectionNotifyProc(mainCid, (void *)onWindowCreatedOrDestroyed, connectionEvents[i], NULL);
             connectionRegistered[i] = false;
         }
@@ -1691,6 +1840,7 @@ static uint32_t activeAsked = 0;
 // The second lists the windows with an `opacity` rule, for the masks.
 static int l_set(lua_State *L) {
     luaL_checktype(L, 1, LUA_TTABLE);
+    registerEvents(true);
     int n = (int)luaL_len(L, 1);
     if (n > MAX_RINGS) n = MAX_RINGS;
     uint32_t *wids = calloc(n > 0 ? n : 1, sizeof(uint32_t));
@@ -1732,6 +1882,7 @@ static int l_set(lua_State *L) {
         for (int i = 0; i < ringCount; i++) {
             if (rings[i].target && !keep[i]) freeRing(&rings[i]);
         }
+        trimIdleRings();
         finishMasking();
         free(wids);
     });
@@ -1773,6 +1924,7 @@ static int l_previewer(lua_State *L) {
 // rest of the windows on screen are asked about too.
 static int l_watch(lua_State *L) {
     luaL_checktype(L, 1, LUA_TTABLE);
+    registerEvents(true);
     managedCount = luaWindowIds(L, 1, managed, MAX_WATCHED);
     requestWatch();
     return 0;
@@ -2006,19 +2158,7 @@ static void releaseAll(void) {
     commitChanges();
     for (int i = 0; i < ringCount; i++) {
         freeRing(&rings[i]);
-        SLSReleaseWindow(drawCid, rings[i].wid);
-        if ([rings[i].context respondsToSelector:@selector(invalidate)]) {
-            [rings[i].context performSelector:@selector(invalidate)];
-        }
-        [rings[i].mask release];
-        [rings[i].tabLayers release];
-        [rings[i].barMask release];
-        [rings[i].labels release];
-        [rings[i].bar release];
-        [rings[i].layer release];
-        [rings[i].content release];
-        [rings[i].root release];
-        [rings[i].context release];
+        releaseRingWindow(&rings[i]);
     }
     ringCount = 0;
 }
@@ -2057,16 +2197,23 @@ static int l_style(lua_State *L) {
 
 static int l_stop(lua_State *L) {
     (void)L;
+    registerEvents(false);
     activeAsked = 0;
+    managedCount = 0;
+    os_unfair_lock_lock(&watchLock);
+    extraCount = 0;
+    os_unfair_lock_unlock(&watchLock);
     os_unfair_lock_lock(&notedLock);
     noted.movedCount = noted.otherCount = noted.previewCount = 0;
     noted.restack = false;
     os_unfair_lock_unlock(&notedLock);
+    atomic_store(&overviewCheckQueued, false);
     dispatch_sync(queue, ^{
         if (overviewCheck && overviewCheckRunning) {
             dispatch_suspend(overviewCheck);
             overviewCheckRunning = false;
         }
+        overviewFollowUps = 0;
         overview = false;
         masks.on = false;
         if (releaseCheck && releaseCheckRunning) {
@@ -2076,7 +2223,7 @@ static int l_stop(lua_State *L) {
         releaseAll();
         for (int i = 0; i < MAX_BARS; i++) freeBar(&bars[i]);
         active = 0;
-        opacityCount = radiusCount = askedCount = seenCount = 0;
+        opacityCount = radiusCount = radiusCursor = askedCount = seenCount = 0;
         snapshotTaken = snapshotTruncated = false;
     });
     stopWatchAsk();
@@ -2157,7 +2304,12 @@ int luaopen_hyprspoon_native_border(lua_State *L) {
     memset(&masks, 0, sizeof(masks));
     snapshotTruncated = false;
     snapshotTaken = false;
-    seenCount = opacityCount = radiusCount = managedCount = extraCount = askedCount = 0;
+    seenCount = opacityCount = radiusCount = radiusCursor = managedCount = extraCount = askedCount = 0;
+    cachedDisplayCount = 0;
+    cachedDisplayAt = -10.0;
+    cachedWmPid = 0;
+    memset(nonWmPids, 0, sizeof(nonWmPids));
+    nonWmCursor = 0;
     registerEvents(true);
 
     static const luaL_Reg funcs[] = {

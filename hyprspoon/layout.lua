@@ -925,8 +925,8 @@ local function tileNow(onlyIfChanged, onlyScreenUUID)
         S.settleUntil = hs.timer.secondsSinceEpoch() + BSP_SETTLE
             + (S.instantLayout and 0 or Anim.windowDuration())
         Focus.invalidateWindowCache()
+        Groupbar.update()
     end
-    Groupbar.update()
     if changed then Hooks.fire("layout") end
 
     -- A closed window hands focus back to its tree sibling without moving
@@ -960,8 +960,10 @@ local function mayBeTab(win)
     local f = win:frame()
     if not id or not pid or not f then return false end
     for _, other in ipairs(Util.managedWindows()) do
-        if other:pid() == pid and other:id() ~= id then
-            local of = other:frame()
+        local oid = other:id()
+        local opid = oid and (Util.pidByID[oid] or other:pid())
+        if opid == pid and oid ~= id then
+            local of = Tree.rectFor(oid) or other:frame()
             if of and framesMatch(of, f) then return true end
         end
     end
@@ -1112,6 +1114,7 @@ end
 -- changed.
 S.recheckTimer = nil
 local function scheduleRecheck(step)
+    if not S.tilingEnabled then return end
     step = step or 1
     local delays = { 0.2, 0.4, 0.8 }
     if S.recheckTimer then S.recheckTimer:stop() end
@@ -1249,10 +1252,19 @@ local function stop()
     if spaceMoveTimer then spaceMoveTimer:stop() spaceMoveTimer = nil end
     if S.recheckTimer then S.recheckTimer:stop() S.recheckTimer = nil end
     retileTimer, retilePending, retileForce = nil, false, false
+    signatures = {}
+    pseudoRuled = {}
+    justCreated = {}
+    captureTiled = {}
+    retileSerial = {}
+    retileAt = {}
 end
 
 local function forget(id)
-    if id then pseudoRuled[id] = nil end
+    if id then
+        pseudoRuled[id] = nil
+        justCreated[id] = nil
+    end
 end
 
 M.stop = stop

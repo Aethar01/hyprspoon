@@ -79,7 +79,7 @@ local function dropTarget(targets, point)
     local Groupbar = package.loaded["hyprspoon.groupbar"]
     for _, target in ipairs(targets) do
         if target.bar and Groupbar and Groupbar.slotAt then
-            local slot, marker = Groupbar.slotAt(target.win:id(), point)
+            local slot, marker = Groupbar.slotAt(target.id or target.win:id(), point)
             if slot then return target, "group", marker, slot end
         end
         local f = target.frame
@@ -114,12 +114,12 @@ local function beginDrag(win, member)
                 local frame = Tree.rectFor(wid) or w:frame()
                 if frame then
                     if own and set == own then
-                        table.insert(targets, { win = w, frame = frame, key = sKey, own = true })
+                        table.insert(targets, { id = wid, win = w, frame = frame, key = sKey, own = true })
                     elseif wid ~= win:id() then
                         -- A group's shown window stands for the group; `bar` is the
                         -- height of its bar (0 without one), and marks it a group.
                         local bar = set and set.kind == "group" and (set.groupInset or 0) or nil
-                        table.insert(targets, { win = w, frame = frame, key = sKey, bar = bar })
+                        table.insert(targets, { id = wid, win = w, frame = frame, key = sKey, bar = bar })
                     end
                 end
             end

@@ -31,11 +31,13 @@ local function remember(leaf, id)
     if tabs then lastShown[tabs] = id end
 end
 
-local function preferred(leaf, id)
+local function preferred(leaf, id, onScreen)
     local tabs = Tree.tabsOf(leaf, id)
     if not tabs then return id end
-    local onScreen = {}
-    for _, win in ipairs(hs.window.list(true) or {}) do onScreen[win.kCGWindowNumber] = true end
+    if not onScreen then
+        onScreen = {}
+        for _, win in ipairs(hs.window.list(true) or {}) do onScreen[win.kCGWindowNumber] = true end
+    end
     for _, tab in ipairs(tabs) do
         if onScreen[tab] then lastShown[tabs] = tab return tab end
     end
@@ -44,6 +46,12 @@ local function preferred(leaf, id)
         if tab == saved and Util.windowFor(tab) then return tab end
     end
     return id
+end
+
+local function onScreenSet()
+    local set = {}
+    for _, win in ipairs(hs.window.list(true) or {}) do set[win.kCGWindowNumber] = true end
+    return set
 end
 
 local function sameUnit(leaf, a, b)
@@ -236,8 +244,11 @@ function M.toggle(win)
     else
         local lists = units(leaf)
         local shown = leaf.windowID
-        local picks = {}
-        for i, list in ipairs(lists) do picks[i] = preferred(leaf, list[1]) end
+        local picks, onScreen = {}, nil
+        for i, list in ipairs(lists) do
+            if not onScreen and Tree.tabsOf(leaf, list[1]) then onScreen = onScreenSet() end
+            picks[i] = preferred(leaf, list[1], onScreen)
+        end
         leaf.members, leaf.kind, leaf.tabs, leaf.groupInset = nil, nil, nil, nil
         for i, list in ipairs(lists) do
             local holds = false
@@ -299,8 +310,11 @@ function M.info(id)
     local leaf, key = Tree.setOf(id)
     if not leaf or leaf.kind ~= "group" then return nil end
     remember(leaf, leaf.windowID)
-    local members, selected = units(leaf), {}
-    for i, list in ipairs(members) do selected[i] = preferred(leaf, list[1]) end
+    local members, selected, onScreen = units(leaf), {}, nil
+    for i, list in ipairs(members) do
+        if not onScreen and Tree.tabsOf(leaf, list[1]) then onScreen = onScreenSet() end
+        selected[i] = preferred(leaf, list[1], onScreen)
+    end
     return { members = members, selected = selected, shown = leaf.windowID,
         rect = key and leaf.rect or nil, key = key }
 end

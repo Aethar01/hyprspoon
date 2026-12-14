@@ -147,6 +147,12 @@ local function onGesture(event)
             sumY = sumY + touch.normalizedPosition.y
         end
     end
+    -- 1- and 2-finger touches (pointing, scrolling) are never swipes; exit
+    -- immediately before querying layout or scroll config at 60-120Hz.
+    if n < 3 then
+        if swipe then endActive() end
+        return false
+    end
     local cfg = S.cfg.swipe
     local workspaces = not S.overviewOpen and cfg and n == cfg.fingers
     -- Vertical overview swipe stays off if workspaces already swipe vertically

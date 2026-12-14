@@ -83,6 +83,17 @@ static os_unfair_lock requestsLock = OS_UNFAIR_LOCK_INIT;
 // Set while Lua closes: runs return at once so the queues drain.
 static atomic_bool stopping = false;
 
+// With requestsLock held: drops an idle, non-sole request slot so requestCount
+// stays proportional to active moves/animations instead of saturating at 512.
+static void maybeRemoveRequestLocked(Request *r) {
+    if (!r || r->pending || r->animating || r->sole) return;
+    int idx = (int)(r - requests);
+    if (idx < 0 || idx >= requestCount) return;
+    requests[idx] = requests[--requestCount];
+    if (requestCount > 0) evictCursor %= requestCount;
+    else evictCursor = 0;
+}
+
 // With requestsLock held.
 static Request *requestFor(uint32_t wid, bool create) {
     for (int i = 0; i < requestCount; i++) {
@@ -108,6 +119,17 @@ static Request *requestFor(uint32_t wid, bool create) {
         }
     }
     return NULL;
+}
+
+void framesClearSole(uint32_t wid) {
+    if (!wid) return;
+    os_unfair_lock_lock(&requestsLock);
+    Request *r = requestFor(wid, false);
+    if (r) {
+        r->sole = false;
+        maybeRemoveRequestLocked(r);
+    }
+    os_unfair_lock_unlock(&requestsLock);
 }
 
 static uint64_t generationOf(uint32_t wid) {
@@ -146,6 +168,7 @@ typedef struct {
 static App *apps[MAX_APPS]; // guarded by appsLock (always acquired before requestsLock)
 static int appCount = 0;
 static os_unfair_lock appsLock = OS_UNFAIR_LOCK_INIT;
+static dispatch_queue_t reapQueue = NULL;
 
 static void releaseApp(void *context) {
     App *app = context;
@@ -168,52 +191,60 @@ static void drop(App *app) {
     free(app);
 }
 
-// With appsLock held. Returns any evicted dead App via *evicted for the
-// caller to drop() after releasing appsLock.
-static App *appForLocked(pid_t pid, bool create, App **evicted) {
-    if (evicted) *evicted = NULL;
+static void dropAsync(void *context) {
+    drop((App *)context);
+}
+
+// Reaps dead Apps asynchronously so callers (including the drag event tap)
+// never block on dispatch_sync_f.
+static void reapDead(App **dead, int count) {
+    for (int i = 0; i < count; i++) {
+        if (reapQueue) dispatch_async_f(reapQueue, dead[i], dropAsync);
+        else drop(dead[i]);
+    }
+}
+
+// With appsLock held. Reaps any exited Apps into `dead` (caller drops them
+// after releasing appsLock) so dead queues and AX refs don't accumulate.
+static App *appForLocked(pid_t pid, bool create, App **dead, int *deadCount) {
+    if (deadCount) *deadCount = 0;
     // Hammerspoon's own windows (the Console) never: accessibility calls to
     // our own process run AppKit in place, and AppKit off the main thread
     // crashes. Lua moves them through hs.window instead.
-    if (pid == getpid() || atomic_load(&stopping)) return NULL;
+    if (pid <= 0 || pid == getpid() || atomic_load(&stopping)) return NULL;
     for (int i = 0; i < appCount; i++) {
         if (apps[i]->pid == pid) return apps[i];
     }
     if (!create) return NULL;
-    int slot = appCount;
-    if (slot == MAX_APPS) {
-        // Full: reuse the slot of an app that has quit.
-        slot = -1;
-        for (int i = 0; i < appCount; i++) {
+    if (dead && deadCount) {
+        for (int i = 0; i < appCount; ) {
             if (kill(apps[i]->pid, 0) != 0 && errno == ESRCH) {
-                if (evicted) *evicted = apps[i];
-                slot = i;
-                break;
+                dead[(*deadCount)++] = apps[i];
+                apps[i] = apps[--appCount];
+            } else {
+                i++;
             }
         }
-        if (slot < 0) return NULL;
     }
+    if (appCount >= MAX_APPS) return NULL;
     App *app = calloc(1, sizeof(App));
-    if (!app) {
-        if (evicted) *evicted = NULL;
-        return NULL;
-    }
+    if (!app) return NULL;
     app->pid = pid;
     char label[64];
     snprintf(label, sizeof(label), "hyprspoon.frames.%d", pid);
     app->queue = dispatch_queue_create(label, DISPATCH_QUEUE_SERIAL);
-    apps[slot] = app;
-    if (slot == appCount) appCount++;
+    apps[appCount++] = app;
     return app;
 }
 
 dispatch_queue_t framesWorker(pid_t pid) {
-    App *evicted = NULL;
+    App *dead[MAX_APPS];
+    int deadCount = 0;
     os_unfair_lock_lock(&appsLock);
-    App *app = appForLocked(pid, true, &evicted);
+    App *app = appForLocked(pid, true, dead, &deadCount);
     dispatch_queue_t q = app ? app->queue : NULL;
     os_unfair_lock_unlock(&appsLock);
-    if (evicted) drop(evicted);
+    if (deadCount) reapDead(dead, deadCount);
     return q;
 }
 
@@ -221,20 +252,17 @@ dispatch_queue_t framesWorker(pid_t pid) {
 // Accessibility, on the app's queue
 // ---------------------------------------------------------------------------
 
-static CFNumberRef widNumber(uint32_t wid) {
-    return CFNumberCreate(NULL, kCFNumberSInt32Type, &wid);
-}
-
 // The window's element, from the app's window list (read again when the
-// window isn't in what was read last).
+// window isn't in what was read last). Keyed directly by (uintptr_t)wid to
+// avoid per-lookup CFNumber allocations.
 static AXUIElementRef windowElement(App *app, uint32_t wid) {
+    if (!wid) return NULL;
     if (!app->element) {
         app->element = AXUIElementCreateApplication(app->pid);
         AXUIElementSetMessagingTimeout(app->element, 1.0);
-        app->windows = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks);
+        app->windows = CFDictionaryCreateMutable(NULL, 0, NULL, &kCFTypeDictionaryValueCallBacks);
     }
-    CFNumberRef key = widNumber(wid);
+    const void *key = (const void *)(uintptr_t)wid;
     AXUIElementRef win = (AXUIElementRef)CFDictionaryGetValue(app->windows, key);
     if (!win) {
         CFArrayRef list = NULL;
@@ -247,23 +275,19 @@ static AXUIElementRef windowElement(App *app, uint32_t wid) {
                 if (_AXUIElementGetWindow(w, &id) == kAXErrorSuccess && id) {
                     AXUIElementSetMessagingTimeout(w, 1.0);
                     tabsRemember(app->pid, id, w);
-                    CFNumberRef k = widNumber(id);
-                    CFDictionarySetValue(app->windows, k, w);
-                    CFRelease(k);
+                    CFDictionarySetValue(app->windows, (const void *)(uintptr_t)id, w);
                 }
             }
             CFRelease(list);
             win = (AXUIElementRef)CFDictionaryGetValue(app->windows, key);
         }
     }
-    CFRelease(key);
     return win;
 }
 
 static void forgetWindow(App *app, uint32_t wid) {
-    CFNumberRef key = widNumber(wid);
-    CFDictionaryRemoveValue(app->windows, key);
-    CFRelease(key);
+    if (!wid || !app->windows) return;
+    CFDictionaryRemoveValue(app->windows, (const void *)(uintptr_t)wid);
 }
 
 static bool readFrame(AXUIElementRef win, CGRect *out) {
@@ -316,6 +340,7 @@ typedef struct {
     CGRect from, target;
     double start, duration;
     uint64_t generation;
+    bool moves, resizes;
 } Animation;
 
 // A request taken up by the app's loop.
@@ -332,7 +357,17 @@ typedef struct {
 static void setAnimating(uint32_t wid, uint64_t generation, bool on) {
     os_unfair_lock_lock(&requestsLock);
     Request *r = requestFor(wid, false);
-    if (r && r->generation == generation) r->animating = on;
+    if (r && r->generation == generation) {
+        r->animating = on;
+        if (!on) maybeRemoveRequestLocked(r);
+    }
+    os_unfair_lock_unlock(&requestsLock);
+}
+
+static void releaseRequest(uint32_t wid, uint64_t generation) {
+    os_unfair_lock_lock(&requestsLock);
+    Request *r = requestFor(wid, false);
+    if (r && r->generation == generation) maybeRemoveRequestLocked(r);
     os_unfair_lock_unlock(&requestsLock);
 }
 
@@ -359,6 +394,7 @@ static void noteGiven(uint32_t wid, uint64_t generation, CGRect target) {
     if (r && r->generation == generation) {
         r->given = target;
         r->haveGiven = true;
+        maybeRemoveRequestLocked(r);
     }
     os_unfair_lock_unlock(&requestsLock);
 }
@@ -418,7 +454,10 @@ static void appLoop(void *context) {
                 if (anims[j].wid == t->wid) removeAnimation(anims, &animCount, j--);
             }
             AXUIElementRef win = windowElement(app, t->wid);
-            if (!win) continue;
+            if (!win) {
+                releaseRequest(t->wid, t->generation);
+                continue;
+            }
             if (!checkedEnhanced) {
                 restore = enhancedOff(app);
                 checkedEnhanced = true;
@@ -432,13 +471,17 @@ static void appLoop(void *context) {
                 setSize(win, from.size);
             } else if (!t->known && !readFrame(win, &from)) {
                 forgetWindow(app, t->wid);
+                releaseRequest(t->wid, t->generation);
                 continue;
             }
-            if (t->duration > 0 && !CGRectEqualToRect(from, t->target) && animCount < MAX_ANIMATIONS) {
+            bool moves = !near(from.origin.x, t->target.origin.x) || !near(from.origin.y, t->target.origin.y);
+            bool resizes = !near(from.size.width, t->target.size.width) || !near(from.size.height, t->target.size.height);
+            if (t->duration > 0 && (moves || resizes) && animCount < MAX_ANIMATIONS) {
                 if (animCount == 0) tick = now();
                 CFRetain(win);
                 setAnimating(t->wid, t->generation, true);
-                anims[animCount++] = (Animation){ t->wid, win, from, t->target, now(), t->duration, t->generation };
+                anims[animCount++] = (Animation){ t->wid, win, from, t->target, now(), t->duration,
+                    t->generation, moves, resizes };
             } else {
                 applyFrame(win, t->target, from);
                 noteGiven(t->wid, t->generation, t->target);
@@ -458,23 +501,27 @@ static void appLoop(void *context) {
             if (p < 0) p = 0;
             if (p >= 1) {
                 // The steps went through every intermediate frame: finish
-                // as a full set.
-                setSize(a->win, a->target.size);
-                setPosition(a->win, a->target.origin);
-                setSize(a->win, a->target.size);
+                // with the final frame.
+                applyFrame(a->win, a->target, a->from);
                 noteGiven(a->wid, a->generation, a->target);
                 removeAnimation(anims, &animCount, i--);
                 continue;
             }
             double e = 1 - (1 - p) * (1 - p);
-            CGRect f = {
-                { a->from.origin.x + (a->target.origin.x - a->from.origin.x) * e,
-                  a->from.origin.y + (a->target.origin.y - a->from.origin.y) * e },
-                { a->from.size.width + (a->target.size.width - a->from.size.width) * e,
-                  a->from.size.height + (a->target.size.height - a->from.size.height) * e },
-            };
-            setPosition(a->win, f.origin);
-            setSize(a->win, f.size);
+            if (a->moves) {
+                CGPoint origin = {
+                    a->from.origin.x + (a->target.origin.x - a->from.origin.x) * e,
+                    a->from.origin.y + (a->target.origin.y - a->from.origin.y) * e,
+                };
+                setPosition(a->win, origin);
+            }
+            if (a->resizes) {
+                CGSize size = {
+                    a->from.size.width + (a->target.size.width - a->from.size.width) * e,
+                    a->from.size.height + (a->target.size.height - a->from.size.height) * e,
+                };
+                setSize(a->win, size);
+            }
         }
 
         double done = now();
@@ -513,9 +560,10 @@ static void request(pid_t pid, uint32_t wid, CGRect target, double duration, boo
     if (!rectFinite(target)) return;
     if (from && !rectFinite(*from)) from = NULL;
     if (!isfinite(duration) || duration < 0) duration = 0;
-    App *evicted = NULL;
+    App *dead[MAX_APPS];
+    int deadCount = 0;
     os_unfair_lock_lock(&appsLock);
-    App *app = appForLocked(pid, true, &evicted);
+    App *app = appForLocked(pid, true, dead, &deadCount);
     if (app) {
         os_unfair_lock_lock(&requestsLock);
         Request *r = requestFor(wid, true);
@@ -529,13 +577,16 @@ static void request(pid_t pid, uint32_t wid, CGRect target, double duration, boo
             if (from) r->from = *from;
             r->generation++;
             r->pending = true;
+            // Any in-flight animation for the old generation will stop without
+            // clearing animating on the new generation, so reset it here.
+            r->animating = false;
             start = wake(app);
         }
         os_unfair_lock_unlock(&requestsLock);
         if (start) dispatch_async_f(app->queue, app, appLoop);
     }
     os_unfair_lock_unlock(&appsLock);
-    if (evicted) drop(evicted);
+    if (deadCount) reapDead(dead, deadCount);
 }
 
 void framesSet(pid_t pid, uint32_t wid, CGRect target, double duration, bool sole) {
@@ -549,9 +600,10 @@ void framesSet(pid_t pid, uint32_t wid, CGRect target, double duration, bool sol
 // Hammerspoon's main thread's included, waited behind them. So a raise
 // still waiting is replaced by the next one for the same app.
 void framesShowTab(pid_t pid, uint32_t wid, uint32_t shown, CFStringRef title) {
-    App *evicted = NULL;
+    App *dead[MAX_APPS];
+    int deadCount = 0;
     os_unfair_lock_lock(&appsLock);
-    App *app = appForLocked(pid, true, &evicted);
+    App *app = appForLocked(pid, true, dead, &deadCount);
     if (app) {
         os_unfair_lock_lock(&requestsLock);
         app->raise = wid;
@@ -564,7 +616,7 @@ void framesShowTab(pid_t pid, uint32_t wid, uint32_t shown, CFStringRef title) {
         if (start) dispatch_async_f(app->queue, app, appLoop);
     }
     os_unfair_lock_unlock(&appsLock);
-    if (evicted) drop(evicted);
+    if (deadCount) reapDead(dead, deadCount);
 }
 
 void framesRaise(pid_t pid, uint32_t wid) {
@@ -577,7 +629,7 @@ static void nothing(void *context) {
 
 void framesWait(pid_t pid) {
     os_unfair_lock_lock(&appsLock);
-    App *app = appForLocked(pid, false, NULL);
+    App *app = appForLocked(pid, false, NULL, NULL);
     dispatch_queue_t q = app ? app->queue : NULL;
     if (q) dispatch_retain(q);
     os_unfair_lock_unlock(&appsLock);
@@ -599,8 +651,9 @@ static int l_liveIDs(lua_State *L) {
         lua_pushnil(L);
         return 1;
     }
-    lua_newtable(L);
-    for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
+    CFIndex n = CFArrayGetCount(list);
+    lua_createtable(L, 0, (int)n);
+    for (CFIndex i = 0; i < n; i++) {
         CGWindowID wid = (CGWindowID)(uintptr_t)CFArrayGetValueAtIndex(list, i);
         lua_pushboolean(L, true);
         lua_rawseti(L, -2, (lua_Integer)wid);
@@ -688,6 +741,11 @@ static int l_gc(lua_State *L) {
     appCount = 0;
     os_unfair_lock_unlock(&appsLock);
     for (int i = 0; i < n; i++) drop(list[i]);
+    if (reapQueue) {
+        dispatch_sync_f(reapQueue, NULL, drained);
+        dispatch_release(reapQueue);
+        reapQueue = NULL;
+    }
     tabsStop();
     os_unfair_lock_lock(&requestsLock);
     requestCount = 0;
@@ -701,6 +759,11 @@ int luaopen_hyprspoon_native_frames(lua_State *L) {
     appCount = 0;
     requestCount = 0;
     evictCursor = 0;
+    if (!reapQueue) {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        reapQueue = dispatch_queue_create("hyprspoon.frames.reap", attr);
+    }
 
     static const luaL_Reg funcs[] = {
         { "liveIDs", l_liveIDs },

@@ -46,15 +46,16 @@ function M.segments(info, cfg, titles)
     local height = M.height(rect, cfg)
     local out = {}
     local count = #info.members
+    if count == 0 then return out end
+    -- Start and end `inset` points in, clear of the window's corners.
+    local total = rect.w + 2 * M.outset(cfg)
+    local inset = math.min(tonumber(cfg.inset) or 0, total / 4)
+    local span = total - 2 * inset
     for i, members in ipairs(info.members) do
         local id = info.selected and info.selected[i] or members[1]
         for _, member in ipairs(members) do
             if member == info.shown then id = member break end
         end
-        -- Start and end `inset` points in, clear of the window's corners.
-        local total = rect.w + 2 * M.outset(cfg)
-        local inset = math.min(tonumber(cfg.inset) or 0, total / 4)
-        local span = total - 2 * inset
         local x, right = inset + span * (i - 1) / count, inset + span * i / count
         local title = titles[id]
         out[i] = { id = id, label = title and title ~= "" and title or "Untitled",
@@ -127,6 +128,8 @@ end
 local function remove(leaf, bar)
     bars[leaf] = nil
     release(bar.id, bar)
+    if bar.leaving and bar.leaving ~= bar.id then release(bar.leaving, bar) end
+    bar.leaving = nil
     bar.canvas:delete()
 end
 
@@ -221,8 +224,10 @@ local function dragEnded(p, point)
         if win then Drop.finishDrag(win, point) else Drop.cancelDrag() end
     end
     -- To focus once the mouse up has landed: the window a drop focused,
-    -- else the group's, as a click would.
+    -- else the group's, as a click would. Release `leaf` now so an off-canvas
+    -- release cannot retain a dissolved leaf table.
     p.focus = (p.tearing and not slot and S.ffmFocusedID) or p.leaf.windowID
+    p.leaf = nil
 end
 
 -- The press on the bar's canvas, and its mouse up, take focus from the
@@ -257,6 +262,8 @@ local function startDrag()
                     refocusTimer = nil
                     if press == p then refocus(p) end
                 end)
+            else
+                p.leaf = nil
             end
             hs.timer.doAfter(0, function()
                 tap:stop()
@@ -333,26 +340,34 @@ function M.update(onlyLeaf)
                 bar.cells = M.segments(info, cfg, titles)
                 -- Under the window, the overlap is the window's to click.
                 local hitH = cfg.under and height or barH
-                for _, cell in ipairs(bar.cells) do cell.h = hitH end
-                local drawn = spec(cfg, bar.cells, height)
-                bar.spec = drawn
-                local out = drawn.outset
+                local shownIdx = 1
+                local nextTitles = {}
+                for i, cell in ipairs(bar.cells) do
+                    cell.h = hitH
+                    nextTitles[i] = cell.label
+                    if cell.shown then shownIdx = i end
+                end
+                local out = M.outset(cfg)
                 local hit = { x = rect.x - out, y = rect.y, w = rect.w + 2 * out, h = hitH }
                 bar.hit = hit
-                -- The canvas's frame, so the border's masks know it covers nothing.
-                drawn.hit = { hit.x, hit.y, hit.w, hit.h }
                 -- Everything but the titles: a change there lays the bar out
-                -- again; titles alone are only retitled.
+                -- again; titles alone are only retitled. Check before building
+                -- spec()/rgba() to avoid color conversions on unchanged updates.
                 local signature = table.concat({ tostring(id), tostring(rect.x), tostring(rect.y),
-                    tostring(rect.w), tostring(barH), tostring(hitH), tostring(#drawn.titles),
-                    tostring(drawn.shown) }, "\0")
+                    tostring(rect.w), tostring(barH), tostring(hitH), tostring(#nextTitles),
+                    tostring(shownIdx) }, "\0")
                 if bar.signature == signature then
-                    for i, title in ipairs(drawn.titles) do
+                    for i, title in ipairs(nextTitles) do
                         if bar.titles[i] ~= title then Border.title(id, i, title) end
                     end
-                    bar.titles = drawn.titles
+                    bar.titles = nextTitles
+                    if bar.spec then bar.spec.titles = nextTitles end
                 else
-                    bar.titles = drawn.titles
+                    local drawn = spec(cfg, bar.cells, height)
+                    bar.spec = drawn
+                    -- The canvas's frame, so the border's masks know it covers nothing.
+                    drawn.hit = { hit.x, hit.y, hit.w, hit.h }
+                    bar.titles = nextTitles
                     bar.signature = signature
                     local old = bar.id
                     bar.id = id
@@ -418,6 +433,9 @@ function M.handOver(from, to)
             for k, v in pairs(bar.spec) do moved[k] = v end
             for i, cell in ipairs(bar.cells or {}) do
                 if cell.id == to then moved.shown = i end
+            end
+            if bar.leaving and bar.leaving ~= from and bar.leaving ~= to then
+                release(bar.leaving, bar)
             end
             bar.id, bar.leaving, bar.spec, bar.signature = to, from, moved, nil
             Border.bar(to, moved)

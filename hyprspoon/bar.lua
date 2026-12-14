@@ -56,19 +56,20 @@ end
 -- picks the numbers in a pill. `colors.text` is the numbers and pill;
 -- `colors.pillText` the numbers in a pill, or nil to cut them out of it.
 local function drawRow(canvas, row, x0, y0, colors, current)
+    local elems = {}
     for _, cell in ipairs(row.cells) do
         local entry = cell.entry
         local inPill = current(entry)
         if inPill then
-            canvas:appendElements({
+            elems[#elems + 1] = {
                 type = "rectangle", action = "fill",
                 frame = { x = x0 + cell.x, y = y0, w = cell.w, h = row.h },
                 roundedRectRadii = { xRadius = row.h * 5 / 18, yRadius = row.h * 5 / 18 },
                 fillColor = colors.text,
-            })
+            }
         end
         local color = inPill and colors.pillText or colors.text
-        canvas:appendElements({
+        elems[#elems + 1] = {
             type = "text", text = Spaces.label(entry.n),
             textFont = row.font, textSize = row.size,
             textAlignment = "center",
@@ -76,8 +77,9 @@ local function drawRow(canvas, row, x0, y0, colors, current)
                 alpha = (inPill or entry.windows) and 1 or 0.4 },
             compositeRule = (inPill and not colors.pillText) and "destinationOut" or "sourceOver",
             frame = { x = x0 + cell.x, y = y0 + (row.h - cell.textH) / 2, w = cell.w, h = cell.textH },
-        })
+        }
     end
+    if #elems > 0 then canvas:appendElements(elems) end
 end
 
 M.entries = entries
@@ -98,9 +100,18 @@ local HEIGHT = 22 -- the image; macOS centres it in the menu bar
 
 local row = nil -- from the last draw, for clicks
 local item = nil
+local lastSig = nil
 
 local function draw()
-    row = layout(entries(), hs.styledtext.defaultFonts.menuBar.size, 18)
+    local list = entries()
+    local parts = {}
+    for i, e in ipairs(list) do
+        parts[i] = string.format("%s:%s:%d", Spaces.label(e.n), e.display ~= nil and "1" or "0", e.windows and 1 or 0)
+    end
+    local sig = table.concat(parts, "|")
+    if sig == lastSig and row then return end
+    lastSig = sig
+    row = layout(list, hs.styledtext.defaultFonts.menuBar.size, 18)
     local canvas = hs.canvas.new({ x = 0, y = 0, w = row.w, h = HEIGHT })
     drawRow(canvas, row, 0, (HEIGHT - row.h) / 2, { text = { white = 0 } },
         function(entry) return entry.display ~= nil end)
@@ -147,7 +158,7 @@ end
 function M.stop()
     redraw:stop()
     if item then item:delete() end
-    item, row = nil, nil
+    item, row, lastSig = nil, nil, nil
 end
 
 return M

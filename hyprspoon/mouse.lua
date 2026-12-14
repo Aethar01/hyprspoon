@@ -156,18 +156,21 @@ function onMouseEvent(event)
         return false
     end
 
-    local point = event:location()
     local flags = event:getFlags()
 
-    if not S.dragState and eventType == mouseTypes.leftMouseDown
-       and modsMatch(flags, S.cfg.mouse.move) then
-        return beginMouseDrag("move", point, "left")
-    elseif not S.dragState and ((eventType == mouseTypes.leftMouseDown
-            and modsMatch(flags, S.cfg.mouse.resize))
-        or (eventType == mouseTypes.rightMouseDown
-            and modsMatch(flags, S.cfg.mouse.rightResize))) then
-        return beginMouseDrag("resize", point, eventType == mouseTypes.leftMouseDown and "left" or "right")
-    elseif S.dragState
+    if not S.dragState then
+        if eventType == mouseTypes.leftMouseDown and modsMatch(flags, S.cfg.mouse.move) then
+            return beginMouseDrag("move", event:location(), "left")
+        elseif (eventType == mouseTypes.leftMouseDown and modsMatch(flags, S.cfg.mouse.resize))
+            or (eventType == mouseTypes.rightMouseDown and modsMatch(flags, S.cfg.mouse.rightResize)) then
+            return beginMouseDrag("resize", event:location(), eventType == mouseTypes.leftMouseDown and "left" or "right")
+        end
+        return false
+    end
+
+    local point = event:location()
+
+    if S.dragState
        and ((S.dragState.button == "left" and eventType == mouseTypes.leftMouseDragged)
             or (S.dragState.button == "right" and eventType == mouseTypes.rightMouseDragged)) then
         if S.dragState.native then return true end

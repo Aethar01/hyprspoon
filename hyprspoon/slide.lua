@@ -104,9 +104,9 @@ end
 
 -- Takes workspace `n`'s windows `ids` on `screen` into its kept picture
 -- (key `key`, `n` by default); true if there was anything to take.
-local function take(n, ids, screen, key)
+local function take(n, ids, screen, key, geom)
     local uuid = screen:getUUID()
-    local g = screenGeometry(screen)
+    local g = geom or screenGeometry(screen)
     local took = #ids > 0 and native.capture(key or n, ids, uuid, g.fullFrame)
     if not key and uuid then
         local byMon = kept[uuid]
@@ -121,11 +121,11 @@ local function take(n, ids, screen, key)
 end
 
 -- Whether workspace `n`'s picture shows it with the windows `ids`, on `screen`.
-local function current(n, ids, screen)
+local function current(n, ids, screen, geom)
     local uuid = screen:getUUID()
     local byMon = uuid and kept[uuid]
     local k = byMon and byMon[n]
-    return k ~= nil and k.ids == signature(ids) and sameGeometry(k.geom, screenGeometry(screen))
+    return k ~= nil and k.ids == signature(ids) and sameGeometry(k.geom, geom or screenGeometry(screen))
 end
 
 -- Records that workspace `n`'s picture was already captured into native
@@ -141,9 +141,9 @@ function M.noteCaptured(n, ids, screen)
 end
 
 -- The slide over `screen`'s usable area, moving as animations.workspaces says.
-local function slide(screen, t)
+local function slide(screen, t, geom)
     local cfg = type(S.cfg.slide) == "table" and S.cfg.slide or {}
-    local g = screenGeometry(screen)
+    local g = geom or screenGeometry(screen)
     t.monitor = screen:getUUID()
     t.frame = g.frame
     t.fullFrame = g.fullFrame
@@ -173,8 +173,9 @@ function M.switch(screen, from, to, outIds, inIds, dir)
     end
     local dx, dy = toward(S.cfg.slide.workspaces, dir)
     if not dx then return false end
-    local took = from and take(from, outIds, screen)
-    local into = current(to, inIds, screen) and to or nil
+    local g = screenGeometry(screen)
+    local took = from and take(from, outIds, screen, nil, g)
+    local into = current(to, inIds, screen, g) and to or nil
     if not took and not into then return false end
     native.run(slide(screen, {
         out = took and from or nil,
@@ -184,7 +185,7 @@ function M.switch(screen, from, to, outIds, inIds, dir)
         -- Over the wallpaper when sliding a picture in: the windows it
         -- shows are already in place beneath.
         backdrop = into ~= nil,
-    }))
+    }, g))
     return true
 end
 
@@ -192,11 +193,13 @@ end
 -- `screen` (with `baseIds`). Call before its windows move. True if a
 -- slide covers it.
 function M.showScratchpad(screen, n, ids, baseIds)
-    if S.overviewSuppressSlide or not native or not S.cfg.slide or not screen or not current(n, ids, screen) then return false end
+    if S.overviewSuppressSlide or not native or not S.cfg.slide or not screen then return false end
+    local g = screenGeometry(screen)
+    if not current(n, ids, screen, g) then return false end
     local dx, dy = toward(S.cfg.slide.scratchpads, 1)
     if not dx then return false end
-    local still = take(nil, baseIds, screen, STILL)
-    native.run(slide(screen, { into = n, still = still and STILL or nil, dx = dx, dy = dy, backdrop = true }))
+    local still = take(nil, baseIds, screen, STILL, g)
+    native.run(slide(screen, { into = n, still = still and STILL or nil, dx = dx, dy = dy, backdrop = true }, g))
     return true
 end
 
@@ -205,8 +208,10 @@ end
 function M.hideScratchpad(screen, n, ids)
     if S.overviewSuppressSlide or not native or not S.cfg.slide or not screen then return false end
     local dx, dy = toward(S.cfg.slide.scratchpads, -1)
-    if not dx or not take(n, ids, screen) then return false end
-    native.run(slide(screen, { out = n, dx = dx, dy = dy }))
+    if not dx then return false end
+    local g = screenGeometry(screen)
+    if not take(n, ids, screen, nil, g) then return false end
+    native.run(slide(screen, { out = n, dx = dx, dy = dy }, g))
     return true
 end
 
@@ -222,11 +227,12 @@ function M.beginPan(screen, from, to, outIds, inIds, dir)
     pan = nil
     if not M.canPan() or not screen then return false end
     local dx, dy = toward(S.cfg.slide.workspaces, dir)
-    local took = take(from, outIds, screen)
-    local into = current(to, inIds, screen) and to or nil
+    local g = screenGeometry(screen)
+    local took = take(from, outIds, screen, nil, g)
+    local into = current(to, inIds, screen, g) and to or nil
     if not took and not into then return false end
     -- Always over the wallpaper: the windows leaving are still beneath.
-    if native.begin(slide(screen, { out = took and from or nil, into = into, dx = dx, dy = dy, backdrop = true })) then
+    if native.begin(slide(screen, { out = took and from or nil, into = into, dx = dx, dy = dy, backdrop = true }, g)) then
         pan = true
     end
     return pan == true
@@ -397,6 +403,13 @@ function M.forget(n)
         end
     end
     if had then native.forget(n) end
+end
+
+-- Window `id` closed: drop any cached thumbnail and scroll-away layer for it.
+function M.forgetWindow(id)
+    if not id then return end
+    local mod = native or Util.native("slide")
+    if mod and mod.forgetWindow then mod.forgetWindow(id) end
 end
 
 -- Displays changed: keep each monitor's own picture and wallpaper cache,

@@ -47,6 +47,7 @@ local function noteFocus(win)
     if dropped then Util.focusTimes[dropped] = nil end
     Util.focusTimes[id] = hs.timer.secondsSinceEpoch()
     Util.winByID[id] = Util.winByID[id] or win
+    if not Util.pidByID[id] and win.pid then Util.pidByID[id] = win:pid() end
     S.ffmFocusedID = id
     Border.focused(win)
     Layout.focused(id)
@@ -116,13 +117,19 @@ end
 local function request(win)
     local id = win:id()
     if not id then return end
+    local now = hs.timer.secondsSinceEpoch()
+    -- Prune stale echo records whose macOS notifications were coalesced or dropped.
+    for oldId, t in pairs(superseded) do
+        if now - t >= ECHO_WINDOW then superseded[oldId] = nil end
+    end
     local previous = S.requestedFocus
-    if previous and previous ~= id then superseded[previous] = hs.timer.secondsSinceEpoch() end
+    if previous and previous ~= id then superseded[previous] = now end
     superseded[id] = nil
     -- Between two windows of the app already in front, bringing the app to
     -- the front changes nothing: only a raise makes it switch windows.
     local from = S.ffmFocusedID
-    local pid = Util.pidByID[id]
+    local pid = Util.pidByID[id] or (win.pid and win:pid())
+    if pid then Util.pidByID[id] = pid end
     -- After reload there may be no recorded focus; a raise also switches
     -- between same-app windows before the first focus notification arrives.
     local raise = from == nil or covered(id) or (from ~= nil and from ~= id and pid ~= nil and Util.pidByID[from] == pid)
@@ -154,14 +161,27 @@ local function focus(win)
     focusCheck:start()
 end
 
+-- Cached PiP windows on S.pipCache: pipFilter:getWindows() walks every tracked
+-- app on each call, so only refresh when pipFilter reports a change.
+local function invalidatePipCache()
+    S.pipCache = nil
+end
+
 -- The window actions apply to: our own record of focus, falling back to
 -- macOS's when an app we don't track (ignored apps) is frontmost. Never a
 -- window parked on another workspace.
 local function currentWindow()
     local actual
-    if S.running.pipFilter and #S.running.pipFilter:getWindows() > 0 then
-        actual = Util.focusedWindow()
-        if Util.isPictureInPicture(actual) then return nil end
+    if S.running.pipFilter then
+        local pips = S.pipCache
+        if pips == nil then
+            pips = S.running.pipFilter:getWindows() or {}
+            S.pipCache = pips
+        end
+        if #pips > 0 then
+            actual = Util.focusedWindow()
+            if Util.isPictureInPicture(actual) then return nil end
+        end
     end
     local id = Util.focusHistory[1]
     local win = id and Util.winByID[id]
@@ -169,7 +189,8 @@ local function currentWindow()
        and not (S.fullscreen and S.fullscreen[id]) and not (S.offSpace and S.offSpace[id])
        and not Scroll.isAway(id) and not (win.isMinimized and win:isMinimized()) then
         local front = hs.application.frontmostApplication()
-        local pid = Util.pidByID[id]
+        local pid = Util.pidByID[id] or (win.pid and win:pid())
+        if pid then Util.pidByID[id] = pid end
         if front and pid and front:pid() == pid then return win end
     end
     actual = actual or Util.focusedWindow()
@@ -198,7 +219,12 @@ local function windowSnapshot(fresh)
         -- focus doesn't steal focus for the tile underneath it.
         local unmanaged = {}
         if S.running.pipFilter then
-            for _, win in ipairs(S.running.pipFilter:getWindows() or {}) do
+            local pips = S.pipCache
+            if pips == nil then
+                pips = S.running.pipFilter:getWindows() or {}
+                S.pipCache = pips
+            end
+            for _, win in ipairs(pips) do
                 local f = win:frame()
                 if f then unmanaged[#unmanaged + 1] = f end
             end
@@ -207,22 +233,29 @@ local function windowSnapshot(fresh)
         -- filter already tracks our visible, standard windows. WindowServer
         -- supplies live stacking order and floating geometry in one call.
         if S.running.windowFilter then
-            local byID, seen = {}, {}
+            local byID, tileRects, seen = {}, {}, {}
+            local pidMap = Util.pidByID
             local disjointTiles = true
             for _, win in ipairs(Util.managedWindows()) do
                 local id = win:id()
                 if id and not Spaces.isHidden(id) and not Scroll.isAway(id) then
                     byID[id] = win
+                    local pid = (pidMap and pidMap[id]) or (win.pid and win:pid())
+                    if pid and pidMap then pidMap[id] = pid end
                     local tile = Tree.rectFor(id)
+                    if tile then tileRects[id] = tile end
                     if tile and not S.autoFloat[id] then
-                        for _, entry in ipairs(entries) do
-                            local f = entry.frame
-                            if tile.x < f.x + f.w and f.x < tile.x + tile.w
-                               and tile.y < f.y + f.h and f.y < tile.y + tile.h then
-                                disjointTiles = false
+                        if disjointTiles then
+                            for _, entry in ipairs(entries) do
+                                local f = entry.frame
+                                if tile.x < f.x + f.w and f.x < tile.x + tile.w
+                                   and tile.y < f.y + f.h and f.y < tile.y + tile.h then
+                                    disjointTiles = false
+                                    break
+                                end
                             end
                         end
-                        entries[#entries + 1] = { win = win, id = id, frame = tile }
+                        entries[#entries + 1] = { win = win, id = id, pid = pid, frame = tile }
                     else
                         disjointTiles = false
                     end
@@ -240,8 +273,8 @@ local function windowSnapshot(fresh)
                 local win = byID[id]
                 if win then
                     local b = info.kCGWindowBounds
-                    local frame = Tree.rectFor(id) or hs.geometry.rect(b.X, b.Y, b.Width, b.Height)
-                    entries[#entries + 1] = { win = win, id = id, frame = frame }
+                    local frame = tileRects[id] or hs.geometry.rect(b.X, b.Y, b.Width, b.Height)
+                    entries[#entries + 1] = { win = win, id = id, pid = pidMap and pidMap[id], frame = frame }
                     seen[id] = true
                 end
             end
@@ -249,7 +282,7 @@ local function windowSnapshot(fresh)
             for id, win in pairs(byID) do
                 if S.autoFloat[id] and not seen[id] then
                     local f = win:frame()
-                    if f then table.insert(entries, { win = win, id = id, frame = f }) end
+                    if f then entries[#entries + 1] = { win = win, id = id, pid = pidMap and pidMap[id], frame = f } end
                 end
             end
         end
@@ -283,10 +316,12 @@ local function snapshotEntryAt(point, fresh)
         if Util.pointInFrame(point, entry.frame) then top = entry break end
     end
     if not top or S.autoFloat[top.id] then return top end
+    local pidMap = Util.pidByID
+    local topPid = top.pid or (pidMap and pidMap[top.id]) or top.win:pid()
     for _, entry in ipairs(entries) do
-        if S.autoFloat[entry.id] and Util.pointInFrame(point, entry.frame)
-           and entry.win:pid() ~= top.win:pid() then
-            return entry
+        if S.autoFloat[entry.id] and Util.pointInFrame(point, entry.frame) then
+            local entryPid = entry.pid or (pidMap and pidMap[entry.id]) or entry.win:pid()
+            if entryPid ~= topPid then return entry end
         end
     end
     return top
@@ -297,14 +332,21 @@ local function windowUnderPoint(point, fresh)
     return entry and entry.win
 end
 
--- Stops the delayed timers. The prebuild timer is created once at load, so it
--- is stopped but kept. 
+-- Stops the delayed timers and clears cached references.
 local function stop()
     if S.ffmPrebuild then S.ffmPrebuild:stop() end
     if focusCheck then focusCheck:stop() end
+    superseded = {}
+    S.pipCache = nil
+    S.ffmSnapshot = nil
+    S.ffmLastWindow = nil
+    S.ffmFocusedID = nil
+    S.intent = nil
+    S.requestedFocus = nil
 end
 
 M.stop = stop
+M.invalidatePipCache = invalidatePipCache
 M.REASSERT_WINDOW = REASSERT_WINDOW
 M.noteFocus = noteFocus
 M.goneBefore = goneBefore

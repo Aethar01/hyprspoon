@@ -88,11 +88,18 @@ end
 -- window's lifetime, so each window is classified once.
 local MANAGED_ROLES = { "AXStandardWindow", "AXDialog", "AXFloatingWindow", "AXSystemDialog" }
 local windowKinds = {} -- window id -> "standard" | "subwindow" | "ignored"
+local windowKindRetry = {} -- window id -> earliest time to retry after AX error
+local WINDOW_KIND_BACKOFF = 2.0
 
 local function windowKind(win)
     local id = win:id()
     if not id then return "ignored" end
     if windowKinds[id] then return windowKinds[id] end
+    local retryAt = windowKindRetry[id]
+    if retryAt and hs and hs.timer and hs.timer.secondsSinceEpoch
+       and hs.timer.secondsSinceEpoch() < retryAt then
+        return "ignored"
+    end
     local kind = "standard"
     if win:subrole() ~= "AXStandardWindow" then
         local ok, dialog = pcall(function()
@@ -103,10 +110,17 @@ local function windowKind(win)
                 or ax:attributeValue("AXDefaultButton") ~= nil
                 or ax:attributeValue("AXCancelButton") ~= nil
         end)
-        -- Unreadable (a busy app): leave it alone and ask again next time.
-        if not ok then return "ignored" end
+        -- Unreadable (a busy app): back off briefly instead of blocking every
+        -- managedWindows() call in a tight loop.
+        if not ok then
+            if hs and hs.timer and hs.timer.secondsSinceEpoch then
+                windowKindRetry[id] = hs.timer.secondsSinceEpoch() + WINDOW_KIND_BACKOFF
+            end
+            return "ignored"
+        end
         kind = dialog and "subwindow" or "ignored"
     end
+    windowKindRetry[id] = nil
     windowKinds[id] = kind
     return kind
 end
@@ -202,8 +216,12 @@ local function managedWindows()
         local id = win:id()
         if id then
             seen[id] = true
-            if windowKind(win) ~= "ignored" then out[#out + 1] = win end
-            if not windowKinds[id] then complete = false end
+            if windowKind(win) ~= "ignored" then
+                out[#out + 1] = win
+                winByID[id] = winByID[id] or win
+                if not pidByID[id] and win.pid then pidByID[id] = win:pid() end
+            end
+            if not windowKinds[id] and not windowKindRetry[id] then complete = false end
         end
     end
     -- The filter never reports some windows an app shows: the window left
@@ -216,6 +234,8 @@ local function managedWindows()
         if win and not seen[w.id] and win:id() == w.id and windowKind(win) ~= "ignored" then
             seen[w.id] = true
             out[#out + 1] = win
+            winByID[w.id] = winByID[w.id] or win
+            if not pidByID[w.id] then pidByID[w.id] = w.pid or (win.pid and win:pid()) end
         end
     end
     if complete and S.running.windowFilter then managedCache = out end
@@ -415,6 +435,29 @@ local function isWindowAlive(id)
     return false
 end
 
+local function clearTable(t)
+    if not t then return end
+    for k in pairs(t) do t[k] = nil end
+end
+
+-- Drops entries for windows no longer present in WindowServer (`live` map).
+local function pruneDead(live)
+    if not live then return end
+    for _, t in ipairs({
+        winByID, pidByID, windowKinds, windowKindRetry, windowRules, focusTimes,
+        S.windowInfo, S.applied, S.fullscreen, S.offSpace, S.slots, S.floatingFrames,
+    }) do
+        if t then
+            for id in pairs(t) do
+                if type(id) == "number" and not live[id] then t[id] = nil end
+            end
+        end
+    end
+    for i = #focusHistory, 1, -1 do
+        if not live[focusHistory[i]] then table.remove(focusHistory, i) end
+    end
+end
+
 local function stop()
     if watchTimer then watchTimer:stop() end
     if warpTimer then warpTimer:stop() warpTimer = nil end
@@ -422,6 +465,13 @@ local function stop()
     lastManaged = {}
     inGetWindows = false
     disabled = {}
+    clearTable(winByID)
+    clearTable(pidByID)
+    clearTable(windowKinds)
+    clearTable(windowKindRetry)
+    clearTable(windowRules)
+    clearTable(focusHistory)
+    clearTable(focusTimes)
 end
 
 local function pointInFrame(point, frame)
@@ -463,6 +513,7 @@ M.watchWindows = watchWindows
 M.managedWindows = managedWindows
 M.inGetWindows = isInGetWindows
 M.isWindowAlive = isWindowAlive
+M.pruneDead = pruneDead
 M.windowFor = windowFor
 M.WARP_MOUSE_EVENT = WARP_MOUSE_EVENT
 M.warpToWindow = warpToWindow

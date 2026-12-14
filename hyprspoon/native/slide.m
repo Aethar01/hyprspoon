@@ -304,6 +304,7 @@ void slideThumbClear(void) {
 #define MAX_WALLPAPERS 16
 static Shot wallpapers[MAX_WALLPAPERS];
 static int wallpaperCount = 0;
+static uint64_t nextShotGen = 0;
 
 static Shot *pictureFor(const char *monitor, int key) {
     for (int i = 0; i < MAX_PICTURES; i++) {
@@ -562,7 +563,14 @@ static CGImageRef loadWallpaperImageFile(const char *path) {
     NSURL *url = [NSURL fileURLWithPath:nsPath];
     CGImageSourceRef src = CGImageSourceCreateWithURL((CFURLRef)url, NULL);
     if (!src) return NULL;
-    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    // Cap decoded wallpaper size so 6K/8K HEIC files don't allocate 80-150 MB uncompressed.
+    NSDictionary *opts = @{
+        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (id)kCGImageSourceThumbnailMaxPixelSize: @(3840),
+    };
+    CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0, (CFDictionaryRef)opts);
+    if (!img) img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
     CFRelease(src);
     return img;
 }
@@ -654,6 +662,7 @@ static Shot *takeWallpaper(const char *monitor, CGRect display, const char *fall
     Shot *p = allocWallpaperSlot(monitor, display);
     if (p->image) CGImageRelease(p->image);
     p->image = image;
+    p->imageGen = ++nextShotGen;
     copyMonitor(p->monitor, monitor);
     p->relative = true;
     p->bounds = (CGRect){ CGPointZero, display.size };
@@ -890,6 +899,8 @@ static Motion slideMotion = { false, 0.2, 0.6, 800, 38 };
 static void dropBeneath(void);
 static void keepGone(void);
 
+static void sweepExpiredCaches(void);
+
 static void finish(void *unused) {
     (void)unused;
     if (settling != generation) return;
@@ -909,6 +920,7 @@ static void finish(void *unused) {
     }
     fadingOut = false;
     keepGone();
+    sweepExpiredCaches();
     shownCount = 0;
     clearLayers();
     plane = nil;
@@ -1090,7 +1102,7 @@ static unsigned popGeneration = 0;
 
 // Takes the retile down no sooner than `seconds` from now.
 static void endNoSooner(double seconds) {
-    if (fadingOut) return;
+    if (fadingOut || !settled || slideIsStopping()) return;
     double at = CFAbsoluteTimeGetCurrent() + seconds;
     if (at <= retileEnds) return;
     retileEnds = at;
@@ -1259,9 +1271,9 @@ static CALayer *edgeExtended(CGImageRef image, CGRect area, CGRect src, CGFloat 
 }
 
 // Corner radii looked up lately, by window: a window's doesn't change, and
-// asking WindowServer for each tile's on every retile held its overlay up.
-#define MAX_RADII 64
-#define RADIUS_MAX_AGE 10.0
+// asking WindowServer for each tile's on every retile/overview held it up.
+#define MAX_RADII 128
+#define RADIUS_MAX_AGE 600.0
 static struct {
     uint32_t wid;
     CGFloat radius;
@@ -1366,7 +1378,8 @@ static bool offFrame(CGRect r, CGRect frame) {
 // Pictures of tiles that glided off the display, per monitor and window, for
 // when they come back (see above). Each holds the capture it was cut from.
 #define MAX_KEPT 64
-#define KEPT_MAX_AGE 600.0
+#define KEPT_MAX_AGE 300.0
+#define THUMB_MAX_AGE 1800.0
 static struct {
     uint32_t wid;
     char monitor[MONITOR_ID_MAX];
@@ -1392,8 +1405,29 @@ static void dropKeptForMonitor(const char *monitor) {
     }
 }
 
+static void dropKeptForWindow(uint32_t target) {
+    if (!target) return;
+    for (int i = 0; i < MAX_KEPT; i++) {
+        if (kept[i].pic && kept[i].wid == target) dropKept(i);
+    }
+}
+
+static void sweepExpiredCaches(void) {
+    double now = CFAbsoluteTimeGetCurrent();
+    for (int i = 0; i < MAX_KEPT; i++) {
+        if (kept[i].pic && now - kept[i].at >= KEPT_MAX_AGE) dropKept(i);
+    }
+    for (int i = 0; i < MAX_THUMBS; i++) {
+        if (thumbs[i].image && now - thumbs[i].taken >= THUMB_MAX_AGE) {
+            CGImageRelease(thumbs[i].image);
+            memset(&thumbs[i], 0, sizeof(thumbs[i]));
+        }
+    }
+}
+
 // Keeps `pic` for window `w` on `monitor`, in place of one it had, else of the oldest.
 static void keepPicture(const char *monitor, uint32_t w, CALayer *pic) {
+    sweepExpiredCaches();
     int slot = -1, oldest = 0;
     for (int i = 0; i < MAX_KEPT && slot < 0; i++) {
         if (kept[i].pic && kept[i].wid == w && sameMonitor(kept[i].monitor, monitor)) slot = i;
@@ -1565,7 +1599,8 @@ static bool recapture(bool newOnly, bool every) {
         CGImageRef image = atomic_load(&stopping) ? NULL : captureOn(captureCid, wids, w->count, &area, false);
         dispatch_async(queue, ^{
             capturing = false;
-            if (image && !fadingOut && w->generation == generation && retileGeneration == generation && shownCount > 0) {
+            if (!atomic_load(&stopping) && image && !fadingOut && w->generation == generation
+                && retileGeneration == generation && shownCount > 0) {
                 showCaptured(w, image, area);
             }
             if (image) CGImageRelease(image);
@@ -2307,6 +2342,7 @@ static int l_forget(lua_State *L) {
             wallpaperCount = 0;
             dropAllKept();
             slideThumbClear();
+            overviewForget(NULL);
         } else if (!hasKey && hasMon) {
             for (int i = 0; i < wallpaperCount; i++) {
                 if (wallpapers[i].image && sameMonitor(wallpapers[i].monitor, mon)) {
@@ -2315,8 +2351,21 @@ static int l_forget(lua_State *L) {
             }
             dropKeptForMonitor(mon);
             slideThumbForgetMonitor(mon);
+            overviewForget(mon);
         }
         [monCopy release];
+    });
+    return 0;
+}
+
+// forgetWindow(wid): drops any cached thumbnail and scroll-away layer for a
+// closed window so its captures do not stay pinned in memory.
+static int l_forgetWindow(lua_State *L) {
+    uint32_t target = (uint32_t)luaL_optinteger(L, 1, 0);
+    if (!target) return 0;
+    dispatch_async(queue, ^{
+        slideThumbForget(target);
+        dropKeptForWindow(target);
     });
     return 0;
 }
@@ -2846,6 +2895,7 @@ static int l_gc(lua_State *L) {
     // `captureQueue`, then drain `captureQueue` (whose completion blocks go
     // to `queue`), then drain `queue` a second time and release everything.
     dispatch_sync(queue, ^{
+        generation++;
         overviewCancelTimers();
         dispatch_source_cancel(settled);
         dispatch_release(settled);
@@ -2999,6 +3049,7 @@ int luaopen_hyprspoon_native_slide(lua_State *L) {
         { "onChange", l_onChange },
         { "capture", l_capture },
         { "forget", l_forget },
+        { "forgetWindow", l_forgetWindow },
         { "wallpaper", l_wallpaper },
         { "run", l_run },
         { "begin", l_begin },

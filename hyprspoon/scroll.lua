@@ -118,40 +118,42 @@ local function isLeaf(node)
     return node ~= nil and node.windowID ~= nil
 end
 
-local function leavesOf(node, out)
-    if not node then return out end
-    if isLeaf(node) then
-        out[#out + 1] = node
-    else
-        leavesOf(node.a, out)
-        leavesOf(node.b, out)
-    end
-    return out
-end
-
-local function hasVertical(node)
-    if not node or isLeaf(node) then return false end
-    return node.split == "vertical" or hasVertical(node.a) or hasVertical(node.b)
-end
-
 -- A tree's columns, left to right: lists of leaves, top to bottom, with
 -- the column's `width` (its own share, or nil) and `full` (full width).
 -- Vertical splits separate columns; a part of the tree with none is one
--- column.
+-- column. Computed in a single O(N) pass.
 function M.columns(tree)
     local cols = {}
-    local function walk(node)
-        if not node then return end
-        if isLeaf(node) or not hasVertical(node) then
-            local col = leavesOf(node, {})
-            col.width, col.full = col[1].columnWidth, col[1].fullWidth
-            cols[#cols + 1] = col
-            return
-        end
-        walk(node.a)
-        walk(node.b)
+    local function pushCol(leaves)
+        leaves.width, leaves.full = leaves[1].columnWidth, leaves[1].fullWidth
+        cols[#cols + 1] = leaves
     end
-    walk(tree)
+    -- Returns (hasVert, leaves) where `leaves` is populated only when not hasVert.
+    local function walk(node)
+        if not node then return false, nil end
+        if isLeaf(node) then return false, { node } end
+        if node.split == "vertical" then
+            local hvA, lA = walk(node.a)
+            if not hvA and lA then pushCol(lA) end
+            local hvB, lB = walk(node.b)
+            if not hvB and lB then pushCol(lB) end
+            return true, nil
+        end
+        local hvA, lA = walk(node.a)
+        local hvB, lB = walk(node.b)
+        if not hvA and not hvB then
+            if lA and lB then
+                for i = 1, #lB do lA[#lA + 1] = lB[i] end
+                return false, lA
+            end
+            return false, lA or lB
+        end
+        if not hvA and lA then pushCol(lA) end
+        if not hvB and lB then pushCol(lB) end
+        return true, nil
+    end
+    local hv, leaves = walk(tree)
+    if not hv and leaves then pushCol(leaves) end
     return cols
 end
 
@@ -526,14 +528,15 @@ function M.arrange(key, tree, area, screen, byID, full)
     -- Each tile: its leaf, rect on the strip, and where that is.
     local least = S.cfg.minHeight
     local tiles = {}
+    local colWeights = {}
     for i, col in ipairs(cols) do
         local colRect = hs.geometry.rect(inner.x + starts[i] - x, area.y, widths[i], area.h)
         local where = M.classify(colRect, sf, others, area)
-        local heights = M.heights((function()
-            local t = {}
-            for j, leaf in ipairs(col) do t[j] = #col > 1 and leaf.windowHeight or nil end
-            return t
-        end)(), #col, area.h, gap, least)
+        for k in pairs(colWeights) do colWeights[k] = nil end
+        if #col > 1 then
+            for j, leaf in ipairs(col) do colWeights[j] = leaf.windowHeight end
+        end
+        local heights = M.heights(colWeights, #col, area.h, gap, least)
         local y = area.y
         for j, leaf in ipairs(col) do
             local rect = hs.geometry.rect(colRect.x, y, colRect.w, heights[j])
@@ -664,6 +667,8 @@ function M.viewOffset(key)
     return view and view.x or 0
 end
 
+local commit -- forward declaration for M.reorderWindow
+
 -- Reorders the column holding `fromID` before or after the column holding
 -- `targetID` (`side` "left" or "right"), used by overview drag-and-drop.
 function M.reorderWindow(key, fromID, targetID, side)
@@ -733,7 +738,7 @@ local function context(win)
 end
 
 -- The columns `cols` become workspace `key`'s tree.
-local function commit(key, cols)
+commit = function(key, cols)
     S.trees[key] = M.build(cols)
     S.keyIndex = {}
     Tree.saveTrees()
@@ -1207,11 +1212,17 @@ local function wheelMods()
 end
 M.wheelMods = wheelMods
 
+local ALL_MODS = { "cmd", "alt", "ctrl", "shift", "fn" }
+
 local function modsHeld(flags, mods)
-    local want = {}
-    for _, m in ipairs(mods) do want[m] = true end
-    for _, m in ipairs({ "cmd", "alt", "ctrl", "shift", "fn" }) do
-        if (flags[m] and true or false) ~= (want[m] or false) then return false end
+    if flags.containExactly then return flags:containExactly(mods) end
+    for i = 1, #ALL_MODS do
+        local m = ALL_MODS[i]
+        local want = false
+        for j = 1, #mods do
+            if mods[j] == m then want = true break end
+        end
+        if (flags[m] and true or false) ~= want then return false end
     end
     return true
 end
@@ -1249,17 +1260,23 @@ end
 -- and settles on one when the fingers lift; a mouse wheel's step focuses
 -- the column beside. True to keep the event from the app beneath.
 function M.onScrollWheel(e)
-    if S.overviewOpen or S.dragState then
+    if S.overviewOpen or S.dragState or not S.tilingEnabled then
         if wheelPan then cancelWheelPan() end
         return false
+    end
+    -- If macOS dropped a previous gesture's lift/cancel event, don't stay stuck
+    -- swallowing unrelated scrolls once idle.
+    local now = hs.timer.secondsSinceEpoch()
+    if wheelPan and wheelPan.lastAt and now - wheelPan.lastAt > 0.75 then
+        cancelWheelPan()
+    end
+    if not wheelPan then
+        local mods = wheelMods()
+        if not mods or not modsHeld(e:getFlags(), mods) then return false end
     end
     local P = hs.eventtap.event.properties
     local phase = e:getProperty(P.scrollWheelEventScrollPhase)
     local momentum = e:getProperty(P.scrollWheelEventMomentumPhase)
-    if not S.tilingEnabled then
-        if wheelPan then cancelWheelPan() end
-        return false
-    end
     if wheelPan then
         -- Coasting after the fingers lift: the settle has it.
         if momentum ~= 0 then return true end
@@ -1269,15 +1286,11 @@ function M.onScrollWheel(e)
             return true
         end
     end
-    local mods = wheelMods()
-    if not mods then return false end
-    if not wheelPan and not modsHeld(e:getFlags(), mods) then return false end
     local dy = e:getProperty(P.scrollWheelEventPointDeltaAxis1)
     local dx = e:getProperty(P.scrollWheelEventPointDeltaAxis2)
     local d = math.abs(dx) > math.abs(dy) and dx or dy
     if e:getProperty(P.scrollWheelEventIsContinuous) ~= 1 then
         -- A mouse wheel: a column a step.
-        local now = hs.timer.secondsSinceEpoch()
         local screen = hs.mouse.getCurrentScreen()
         local key = screen and Tree.keyForScreen(screen)
         local view = key and M.enabled(key) and views[key]
@@ -1304,12 +1317,13 @@ function M.onScrollWheel(e)
         if phase ~= 1 and phase ~= 2 and phase ~= 128 then return false end
         local key, x0 = M.panBegin(hs.mouse.getCurrentScreen())
         if not key then return false end
-        wheelPan = { key = key, x = x0, samples = {} }
+        wheelPan = { key = key, x = x0, samples = {}, lastAt = now }
     end
     local p = wheelPan
     -- The content follows the fingers (natural scrolling or not).
     p.x = p.x - d
-    p.samples[#p.samples + 1] = { t = hs.timer.secondsSinceEpoch(), x = p.x }
+    p.lastAt = now
+    p.samples[#p.samples + 1] = { t = now, x = p.x }
     if #p.samples > 8 then table.remove(p.samples, 1) end
     M.panAt(p.key, p.x)
     return true
@@ -1336,10 +1350,23 @@ function M.bringBack(onlyKey)
 end
 
 function M.forget(id)
-    local a = id and away[id]
+    if not id then return end
+    local a = away[id]
     if a then
         cancelPark(a)
         away[id] = nil
+    end
+    for _, view in pairs(views) do
+        if view.known then view.known[id] = nil end
+        if view.last and view.last.byID then view.last.byID[id] = nil end
+        if view.focusID == id then view.focusID = nil end
+        if view.active == id then view.active = nil end
+        if view.openedFrom and (view.openedFrom.id == id or view.openedFrom.back == id) then
+            view.openedFrom = nil
+        end
+        if view.restore and (view.restore.gone == id or view.restore.back == id) then
+            view.restore = nil
+        end
     end
 end
 
@@ -1358,7 +1385,10 @@ end
 -- where they are; the layout after a reload carries on from there.
 function M.stop()
     cancelWheelPan()
-    for _, view in pairs(views) do view.pan = nil end
+    for _, view in pairs(views) do
+        view.pan = nil
+        view.last = nil
+    end
     for _, a in pairs(away) do cancelPark(a) end
 end
 

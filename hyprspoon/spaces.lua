@@ -547,8 +547,13 @@ local function sync(force, keepScratchpads)
                     if S.filled then S.filled[key] = nil end
                 end
             end
+            if Discover.forget then Discover.forget(id) end
+            if Slide.forgetWindow then Slide.forgetWindow(id) end
+            if Border.forget then Border.forget(id) end
         end
-        save()
+        if Util.pruneDead then Util.pruneDead(live) end
+        local Float = package.loaded["hyprspoon.float"]
+        if Float and Float.pruneFloats then Float.pruneFloats(live) end
         if not keepScratchpads then hideEmptyScratchpads() end
     end
 
@@ -662,7 +667,9 @@ local function claim(win, uuid)
         save()
         return to
     end
-    if not n or (shown[n] ~= uuid and (pins[id] or 0) < hs.timer.secondsSinceEpoch()) then
+    local now = hs.timer.secondsSinceEpoch()
+    if pins[id] and pins[id] < now then pins[id] = nil end
+    if not n or (shown[n] ~= uuid and not pins[id]) then
         local was = n
         n = active[uuid]
         of[id] = n
@@ -882,7 +889,10 @@ function M.gotoWorkspace(n)
     claimAll()
     -- Scratchpads come to the pointer, like Hyprland's special workspaces.
     local uuid = n > NAMED_BASE and pointerUUID() or targetDisplay(n)
-    if active[uuid] == n and not under[uuid] and uuid == pointerUUID() then return end
+    if active[uuid] == n and not under[uuid] and uuid == pointerUUID() then
+        S.spaceFocusWin = nil
+        return
+    end
     switchTo(n, uuid)
 end
 
@@ -1290,8 +1300,10 @@ end
 -- A window closed, or left for a full-screen Space or the Dock. It stays
 -- pinned (pruned in sync once it's gone for good).
 function M.forget(id)
-    if not id or (of[id] == nil and parked[id] == nil) then return end
+    if not id then return end
+    local had = of[id] ~= nil or parked[id] ~= nil
     of[id], parked[id], pins[id], info[id] = nil, nil, nil, nil
+    if not had then return end
     save()
     hideEmptyScratchpads()
 end
@@ -1673,6 +1685,7 @@ end
 -- Flushes a pending save (reload, shutdown).
 function M.stop()
     lastScreenSig = nil
+    S.spaceFocusWin = nil
     if ruleSwitchTimer then ruleSwitchTimer:stop() ruleSwitchTimer = nil end
     if saveTimer then saveNow() end
 end

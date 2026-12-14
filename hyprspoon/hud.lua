@@ -23,6 +23,7 @@ local Bar = require("hyprspoon.bar")
 
 local popups = {} -- screen UUID -> { canvas =, timer = }
 local badges = {} -- screen UUID -> canvas
+local badgeSigs = {} -- screen UUID -> signature of currently drawn badge
 
 -- Whether the menu bar auto-hides on the desktop ("Always" or "On Desktop
 -- Only"). The usable area can't tell: on a display with a notch it stays
@@ -78,6 +79,7 @@ local function panel(uuid, list, size, position)
 end
 
 local function screenFor(uuid)
+    if hs.screen.find then return hs.screen.find(uuid) end
     for _, screen in ipairs(hs.screen.allScreens()) do
         if screen:getUUID() == uuid then return screen end
     end
@@ -123,29 +125,51 @@ local CORNERS = {
 
 local function drawBadges()
     local cfg = S.cfg.indicators.badge
+    if not cfg and next(badges) == nil then return end
+    local allEntries = cfg and Bar.entries() or nil
+    local style = hs.host.interfaceStyle() or ""
     local seen = {}
     for _, screen in ipairs(hs.screen.allScreens()) do
         local uuid = screen:getUUID()
-        if badges[uuid] then badges[uuid]:delete() badges[uuid] = nil end
         if cfg and wanted(cfg.show, screen) then
             seen[uuid] = true
-            local list = Bar.entries()
+            local list = allEntries
             if not cfg.all then
-                list = hs.fnutils.filter(list, function(entry) return entry.display == uuid end)
+                list = hs.fnutils.filter(allEntries, function(entry) return entry.display == uuid end)
             end
             if #list > 0 then
                 local frame = screen:frame()
-                local corner = CORNERS[cfg.corner] or CORNERS.bottomRight
-                badges[uuid] = panel(uuid, list, cfg.size, function(w, h)
-                    return corner(frame, w, h, cfg.margin)
-                end)
-                badges[uuid]:show()
+                local parts = { style, tostring(cfg.size), tostring(cfg.corner), tostring(cfg.margin),
+                    tostring(frame.x), tostring(frame.y), tostring(frame.w), tostring(frame.h) }
+                for _, entry in ipairs(list) do
+                    parts[#parts + 1] = string.format("%s:%d:%d",
+                        Spaces.label(entry.n), entry.display == uuid and 1 or 0, entry.windows and 1 or 0)
+                end
+                local sig = table.concat(parts, "|")
+                if badgeSigs[uuid] ~= sig or not badges[uuid] then
+                    if badges[uuid] then badges[uuid]:delete() badges[uuid] = nil end
+                    local corner = CORNERS[cfg.corner] or CORNERS.bottomRight
+                    badges[uuid] = panel(uuid, list, cfg.size, function(w, h)
+                        return corner(frame, w, h, cfg.margin)
+                    end)
+                    badges[uuid]:show()
+                    badgeSigs[uuid] = sig
+                end
+            elseif badges[uuid] then
+                badges[uuid]:delete()
+                badges[uuid], badgeSigs[uuid] = nil, nil
             end
+        elseif badges[uuid] then
+            badges[uuid]:delete()
+            badges[uuid], badgeSigs[uuid] = nil, nil
         end
     end
     -- Displays that have gone.
     for uuid, canvas in pairs(badges) do
-        if not seen[uuid] then canvas:delete() badges[uuid] = nil end
+        if not seen[uuid] then
+            canvas:delete()
+            badges[uuid], badgeSigs[uuid] = nil, nil
+        end
     end
 end
 
@@ -153,6 +177,7 @@ end
 local redraw = hs.timer.delayed.new(0.05, drawBadges)
 
 function M.update()
+    if not S.cfg.indicators.badge and next(badges) == nil then return end
     redraw:start()
 end
 
@@ -174,6 +199,7 @@ function M.stop()
     redraw:stop()
     for uuid in pairs(popups) do closePopup(uuid) end
     for uuid, canvas in pairs(badges) do canvas:delete() badges[uuid] = nil end
+    badgeSigs = {}
 end
 
 return M

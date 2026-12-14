@@ -235,15 +235,16 @@ local function saveTreesNow()
     end
     for key in pairs(S.untiled) do untiled[key] = true end
     -- Like workspace state, prune against WindowServer rather than walking
-    -- every app's windows over accessibility. The on-screen list leaves out
-    -- other Spaces and hidden apps, so a window missing from it is only
-    -- dropped once the all-window query confirms it's gone; without that
-    -- query it's kept.
-    local live, pseudoAway, all = {}, {}, nil
-    for _, win in ipairs(hs.window.list(true) or {}) do
-        if win.kCGWindowNumber then live[win.kCGWindowNumber] = true end
-    end
+    -- every app's windows over accessibility. Skip querying WindowServer when
+    -- there are no away entries to prune.
+    local pseudoAway, live, all = {}, nil, nil
     local function gone(id)
+        if live == nil then
+            live = {}
+            for _, win in ipairs(hs.window.list(true) or {}) do
+                if win.kCGWindowNumber then live[win.kCGWindowNumber] = true end
+            end
+        end
         if live[id] then return false end
         if all == nil then
             local frames = Util.native("frames")
@@ -597,6 +598,15 @@ local function swapIDs(node, idA, idB)
     end
 end
 
+-- Zero-allocation leaf lookup used on hot paths (rectFor, setOf, isHidden).
+local function findLeaf(node, windowID)
+    if not node then return nil end
+    if isLeaf(node) then
+        return hasID(node, windowID) and node or nil
+    end
+    return findLeaf(node.a, windowID) or findLeaf(node.b, windowID)
+end
+
 -- Split nodes above a leaf, nearest first, with the branch the leaf is in.
 -- Also returns the leaf itself.
 local function ancestors(node, windowID)
@@ -607,12 +617,15 @@ local function ancestors(node, windowID)
         return nil
     end
 
-    for _, branch in ipairs({"a", "b"}) do
-        local path, leaf = ancestors(node[branch], windowID)
-        if path then
-            table.insert(path, { node = node, branch = branch })
-            return path, leaf
-        end
+    local path, leaf = ancestors(node.a, windowID)
+    if path then
+        path[#path + 1] = { node = node, branch = "a" }
+        return path, leaf
+    end
+    path, leaf = ancestors(node.b, windowID)
+    if path then
+        path[#path + 1] = { node = node, branch = "b" }
+        return path, leaf
     end
     return nil
 end
@@ -720,6 +733,46 @@ local function findByID(windowID)
     return nil
 end
 
+-- Fast non-allocating leaf+key lookup for callers that don't need the split path.
+local function findLeafByID(windowID)
+    if not windowID then return nil end
+    local cachedKey = S.keyIndex[windowID]
+    if cachedKey and S.trees[cachedKey] and not S.untiled[cachedKey] then
+        local leaf = findLeaf(S.trees[cachedKey], windowID)
+        if leaf then return leaf, cachedKey end
+    end
+    local firstLeaf, firstKey = nil, nil
+    local found = nil
+    for key, tree in pairs(S.trees) do
+        if not S.untiled[key] then
+            local leaf = findLeaf(tree, windowID)
+            if leaf then
+                if not firstLeaf then
+                    firstLeaf, firstKey = leaf, key
+                else
+                    if not found then found = { { leaf = firstLeaf, key = firstKey } } end
+                    found[#found + 1] = { leaf = leaf, key = key }
+                end
+            end
+        end
+    end
+    if not firstLeaf then return nil end
+    if found then
+        local active = {}
+        for _, screen in ipairs(hs.screen.allScreens()) do
+            active[keyForScreen(screen)] = true
+        end
+        for _, candidate in ipairs(found) do
+            if active[candidate.key] then
+                firstLeaf, firstKey = candidate.leaf, candidate.key
+                break
+            end
+        end
+    end
+    S.keyIndex[windowID] = firstKey
+    return firstLeaf, firstKey
+end
+
 -- Floats are never tiles, even while a tree that hasn't been reconciled
 -- since they started floating still holds them, and nor are the hidden
 -- members of a set: only the window on show holds the tile.
@@ -727,7 +780,7 @@ end
 -- own size in its tile.
 local function rectFor(windowID)
     if not S.tilingEnabled or S.autoFloat[windowID] then return nil end
-    local _, leaf = findByID(windowID)
+    local leaf = findLeafByID(windowID)
     if not leaf or leaf.windowID ~= windowID then return nil end
     return leaf.fullRect or leaf.pseudoRect or leaf.rect
 end
@@ -735,7 +788,7 @@ end
 -- Whether a tile is out of sight under its workspace's maximized window.
 local function behindMaximized(windowID)
     if not S.tilingEnabled or next(S.maximized) == nil or S.autoFloat[windowID] then return false end
-    local _, _, key = findByID(windowID)
+    local _, key = findLeafByID(windowID)
     local maxID = key and S.maximized[key]
     return maxID ~= nil and maxID ~= windowID
 end
@@ -743,7 +796,7 @@ end
 -- Whether a window is filling its whole display (no ring around it).
 local function filling(windowID)
     if not S.tilingEnabled or next(S.filled) == nil or S.autoFloat[windowID] then return false end
-    local _, _, key = findByID(windowID)
+    local _, key = findLeafByID(windowID)
     return key ~= nil and S.filled[key] == true and S.maximized[key] == windowID
 end
 
@@ -758,12 +811,13 @@ end
 -- set is away from the trees (floating, full screen, on a workspace not
 -- laid out since). nil if `id` isn't in a set.
 local function setOf(id)
-    local _, leaf, key = findByID(id)
+    if not id then return nil end
+    local leaf, key = findLeafByID(id)
     if leaf and leaf.members then return leaf, key end
     -- Untiling removes tile geometry, not group membership. Keep hidden
     -- members parked so toggling back cannot expose stale parked windows.
     for untiledKey in pairs(S.untiled) do
-        local _, member = ancestors(S.trees[untiledKey], id)
+        local member = findLeaf(S.trees[untiledKey], id)
         if member and member.members then return member, untiledKey end
     end
     local away = S.setsAway[id]

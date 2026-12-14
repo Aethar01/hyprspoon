@@ -38,7 +38,12 @@ static inline void luaCallbackSet(LuaCallback *cb, lua_State *L, int index) {
     if (lua_isfunction(L, index)) {
         lua_pushvalue(L, index);
         cb->ref = luaL_ref(L, LUA_REGISTRYINDEX);
-        cb->L = L;
+        // Bind to the main thread so callbacks registered from a coroutine
+        // cannot hold a dangling lua_State after the coroutine is collected.
+        lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_MAINTHREAD);
+        lua_State *mainL = lua_tothread(L, -1);
+        lua_pop(L, 1);
+        cb->L = mainL ? mainL : L;
     }
 }
 
