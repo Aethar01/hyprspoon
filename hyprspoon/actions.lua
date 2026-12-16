@@ -45,7 +45,18 @@ end
 
 function M.closeWindow()
     local win = Focus.currentWindow()
-    if win then win:close() end
+    if not win then return end
+    local pid = (Util.pidByID and Util.pidByID[win:id()]) or (win.pid and win:pid())
+    win:close()
+    -- Fast backstop for apps that close windows without firing AXUIElementDestroyed.
+    local filter = S.running and S.running.windowFilter
+    if pid and filter and filter.rescan and hs and hs.timer and hs.timer.doAfter then
+        hs.timer.doAfter(0.05, function()
+            if S.running and S.running.windowFilter == filter and filter.rescan then
+                filter:rescan(pid)
+            end
+        end)
+    end
 end
 
 -- Native macOS fullscreen (its own Space).
