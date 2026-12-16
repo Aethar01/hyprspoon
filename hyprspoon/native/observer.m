@@ -236,6 +236,9 @@ static int gIgnoredCount = 0;
 static LuaCallback gCallback = LUA_CALLBACK_NONE;
 static atomic_bool gRunning = false;
 static atomic_uint_fast64_t gGeneration = 0;
+static _Atomic pid_t gActivePid = 0;
+static _Atomic uint32_t gFocusedWid = 0;
+static _Atomic pid_t gFocusedPid = 0;
 
 static id gWsObserver = nil;
 static bool gSLCreateRegistered = false;
@@ -877,6 +880,24 @@ static bool tryRegisterNewWindow(pid_t pid, uint32_t wid, AXUIElementRef winEl, 
     return true;
 }
 
+// Emits "focused" only if `pid` is still the frontmost active application and
+// `wid` is tracked (not hidden/minimized/background) and not already focused.
+static void emitFocusedIfActive(uint32_t wid, pid_t pid, const char *appName, uint64_t gen) {
+    if (!wid || pid <= 0) return;
+    if (pid != atomic_load(&gActivePid)) return;
+
+    bool tracked = false;
+    os_unfair_lock_lock(&gAppsLock);
+    ObservedApp *a = findAppLocked(pid);
+    if (a && !a->hidden && findWidIndex(a, wid) >= 0) tracked = true;
+    os_unfair_lock_unlock(&gAppsLock);
+    if (!tracked) return;
+
+    if (atomic_exchange(&gFocusedWid, wid) == wid) return;
+    atomic_store(&gFocusedPid, pid);
+    emitLuaEvent("focused", wid, pid, appName, gen);
+}
+
 static void queryFocusedWindowForPid(pid_t pid, uint64_t gen) {
     dispatch_queue_t worker = NULL;
     char appName[128] = {0};
@@ -893,7 +914,8 @@ static void queryFocusedWindowForPid(pid_t pid, uint64_t gen) {
 
     char *nameCopy = strdup(appName);
     dispatch_async(worker, ^{
-        if (!atomic_load(&gRunning) || atomic_load(&gGeneration) != gen) {
+        if (!atomic_load(&gRunning) || atomic_load(&gGeneration) != gen
+            || pid != atomic_load(&gActivePid)) {
             free(nameCopy);
             return;
         }
@@ -907,9 +929,10 @@ static void queryFocusedWindowForPid(pid_t pid, uint64_t gen) {
             }
             if (winRef) {
                 CGWindowID wid = 0;
-                if (_AXUIElementGetWindow((AXUIElementRef)winRef, &wid) == kAXErrorSuccess && wid) {
+                if (_AXUIElementGetWindow((AXUIElementRef)winRef, &wid) == kAXErrorSuccess && wid
+                    && pid == atomic_load(&gActivePid)) {
                     tryRegisterNewWindow(pid, wid, (AXUIElementRef)winRef, nameCopy, gen, false);
-                    emitLuaEvent("focused", wid, pid, nameCopy, gen);
+                    emitFocusedIfActive(wid, pid, nameCopy, gen);
                 }
                 CFRelease(winRef);
             }
@@ -948,7 +971,11 @@ static void removeTrackedWidAndEmit(uint32_t wid, uint64_t gen) {
     os_unfair_lock_unlock(&gAppsLock);
 
     if (oldEl) detachWindowNotifs(pid, oldEl);
-    if (found) emitLuaEvent("destroyed", wid, pid, appName, gen);
+    if (found) {
+        uint32_t expected = wid;
+        atomic_compare_exchange_strong(&gFocusedWid, &expected, 0);
+        emitLuaEvent("destroyed", wid, pid, appName, gen);
+    }
 }
 
 // Runs directly on CFRunLoopGetMain() in kCFRunLoopCommonModes (0 thread hops!)
@@ -999,10 +1026,14 @@ static void axCallback(AXObserverRef obs, AXUIElementRef element, CFStringRef no
             rescanPid(pid, false);
         }
     } else if (CFEqual(notification, kAXFocusedWindowChangedNotification)) {
-        if (wid) {
+        // Ignore focus notifications from background (non-frontmost) apps:
+        // macOS can deliver AXFocusedWindowChanged for hidden/background apps
+        // (Electron, browsers, TextEdit), which would otherwise steal focus
+        // and drop the active window's accent border.
+        if (wid && pid == atomic_load(&gActivePid)) {
             if (element) tryRegisterNewWindow(pid, wid, element, appName, gen, true);
             if (atomic_load(&gRunning) && atomic_load(&gGeneration) == gen) {
-                emitLuaEvent("focused", wid, pid, appName, gen);
+                emitFocusedIfActive(wid, pid, appName, gen);
             }
         }
     } else if (CFEqual(notification, kAXWindowMiniaturizedNotification)) {
@@ -1200,7 +1231,22 @@ static void detachApp(pid_t pid, bool emitDestroyed) {
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
     if (!app) return;
     pid_t pid = app.processIdentifier;
+    atomic_store(&gActivePid, pid);
     uint64_t gen = atomic_load(&gGeneration);
+
+    bool isExcluded = (pid <= 0 || pid == getpid()
+        || app.activationPolicy == NSApplicationActivationPolicyProhibited
+        || isSystemExcludedBundle(app.bundleIdentifier ? app.bundleIdentifier.UTF8String : "",
+                                  app.localizedName ? app.localizedName.UTF8String : "")
+        || isUserIgnored(app.localizedName ? app.localizedName.UTF8String : ""));
+
+    if (isExcluded) {
+        uint32_t prevWid = atomic_exchange(&gFocusedWid, 0);
+        pid_t prevPid = atomic_exchange(&gFocusedPid, 0);
+        if (prevWid) emitLuaEvent("unfocused", prevWid, prevPid, "", gen);
+        return;
+    }
+
     bool needsAttach = false;
     bool needsObs = false;
     os_unfair_lock_lock(&gAppsLock);
@@ -1232,6 +1278,10 @@ static void detachApp(pid_t pid, bool emitDestroyed) {
     }
     os_unfair_lock_unlock(&gAppsLock);
 
+    if (atomic_load(&gFocusedPid) == pid) {
+        atomic_store(&gFocusedWid, 0);
+        atomic_store(&gFocusedPid, 0);
+    }
     for (int i = 0; i < n; i++) emitLuaEvent("hidden", wids[i], pid, appName, gen);
 }
 
@@ -1334,6 +1384,10 @@ static int l_start(lua_State *L) {
 
     luaCallbackSet(&gCallback, L, 1);
     atomic_fetch_add(&gGeneration, 1);
+    NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    atomic_store(&gActivePid, front ? front.processIdentifier : 0);
+    atomic_store(&gFocusedWid, 0);
+    atomic_store(&gFocusedPid, 0);
     atomic_store(&gRunning, true);
 
     if (sMainCid && sSLSRegisterConnectionNotifyProc) {

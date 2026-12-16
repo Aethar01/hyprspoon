@@ -141,9 +141,20 @@ function M.forget(id)
     M.sync()
 end
 
+-- Focus leaving for something we don't manage (an ignored app, a helper
+-- window, the desktop) brings us no focus event: check just after the
+-- focused window loses focus.
+local unfocusCheck = hs.timer.delayed.new(0.05, function()
+    local id = native and native.active()
+    if not id then return end
+    local win = Util.focusedWindow()
+    if not win or win:id() ~= id then M.hide() end
+end)
+
 -- Focus went to `win`, or we asked for it.
 function M.focused(win)
     if not native then return end
+    unfocusCheck:stop()
     local id = win and win:id()
     if not id or Spaces.isHidden(id) or Scroll.isAway(id) then
         M.hide()
@@ -158,19 +169,10 @@ end
 -- switching once the overlay is down. Even while it's still out of sight;
 -- its focus event confirms it.
 function M.focusing(win)
+    unfocusCheck:stop()
     local id = native and win and win:id()
     if id then native.focus(id, fade(), barFade()) end
 end
-
--- Focus leaving for something we don't manage (an ignored app, a helper
--- window, the desktop) brings us no focus event: check just after the
--- focused window loses focus.
-local unfocusCheck = hs.timer.delayed.new(0.05, function()
-    local id = native and native.active()
-    if not id then return end
-    local win = Util.focusedWindow()
-    if not win or win:id() ~= id then M.hide() end
-end)
 
 function M.unfocused(win)
     if native and win and win:id() == native.active() then unfocusCheck:start() end

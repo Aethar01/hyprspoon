@@ -16,6 +16,7 @@ local EVENT_MAP = {
     created = "windowCreated",
     destroyed = "windowDestroyed",
     focused = "windowFocused",
+    unfocused = "windowUnfocused",
     minimized = "windowMinimized",
     unminimized = "windowUnminimized",
     hidden = "windowHidden",
@@ -74,6 +75,7 @@ function M.new(ignoreApps, nativeOverride)
     local listeners = {} -- eventName -> { fn, ... }
     local winCache = {}  -- wid -> hs.window
     local lastFocused = nil
+    local lastFocusedID = nil
     local started = false
 
     local function dispatch(eventName, win, appName)
@@ -142,9 +144,16 @@ function M.new(ignoreApps, nativeOverride)
         if kind == "destroyed" then
             local w = winCache[wid] or (Util.winByID and Util.winByID[wid]) or makeDeadStub(wid, pid, appName)
             winCache[wid] = nil
-            if lastFocused and lastFocused == w then lastFocused = nil end
+            if lastFocusedID == wid then lastFocused, lastFocusedID = nil, nil end
             dispatch(eventName, w, appName)
             dispatch("windowsChanged", w, appName)
+            return
+        end
+
+        if kind == "unfocused" then
+            local w = winCache[wid] or (Util.winByID and Util.winByID[wid]) or lastFocused
+            if lastFocusedID == wid then lastFocused, lastFocusedID = nil, nil end
+            if w then dispatch("windowUnfocused", w, appName) end
             return
         end
 
@@ -152,10 +161,11 @@ function M.new(ignoreApps, nativeOverride)
         if not win then return end
 
         if kind == "focused" then
-            if lastFocused and lastFocused ~= win then
+            if lastFocused and lastFocusedID and lastFocusedID ~= wid then
                 dispatch("windowUnfocused", lastFocused, appName)
             end
             lastFocused = win
+            lastFocusedID = wid
         end
 
         dispatch(eventName, win, appName)
@@ -186,6 +196,7 @@ function M.new(ignoreApps, nativeOverride)
         listeners = {}
         winCache = {}
         lastFocused = nil
+        lastFocusedID = nil
         if started then
             started = false
             pcall(native.stop)

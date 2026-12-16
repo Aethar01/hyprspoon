@@ -16,18 +16,20 @@ MODULES = border.so events.so hover.so frames.so slide.so observer.so
 all: $(MODULES)
 
 # Objective-C for CoreAnimation, its objects retained by hand (no ARC).
+# Build to a temporary file and atomically rename so rebuilding while
+# Hammerspoon has the bundle mmap'd can never cause SIGBUS.
 border.so: border.m skylight.h preview.h luacall.h
-	clang $(CFLAGS) $(LDFLAGS) -framework Foundation -framework QuartzCore -framework CoreText border.m -o $@
+	clang $(CFLAGS) $(LDFLAGS) -framework Foundation -framework QuartzCore -framework CoreText border.m -o $@.tmp && mv -f $@.tmp $@
 slide.so: slide.m overview.m slide_internal.h skylight.h lift.h luacall.h
-	clang $(CFLAGS) $(LDFLAGS) -framework Foundation -framework QuartzCore -framework CoreText -framework CoreImage -framework ImageIO slide.m overview.m -o $@
+	clang $(CFLAGS) $(LDFLAGS) -framework Foundation -framework QuartzCore -framework CoreText -framework CoreImage -framework ImageIO slide.m overview.m -o $@.tmp && mv -f $@.tmp $@
 observer.so: observer.m luacall.h
-	clang $(CFLAGS) $(LDFLAGS) -framework Foundation -framework AppKit observer.m -o $@
+	clang $(CFLAGS) $(LDFLAGS) -framework Foundation -framework AppKit observer.m -o $@.tmp && mv -f $@.tmp $@
 events.so: events.c skylight.h luacall.h
 hover.so: hover.c luacall.h
 frames.so: frames.c drag.c focus.c tabs.c frames.h lift.h luacall.h preview.h skylight.h
 
 %.so:
-	clang $(CFLAGS) $(LDFLAGS) $(filter %.c,$^) -o $@
+	clang $(CFLAGS) $(LDFLAGS) $(filter %.c,$^) -o $@.tmp && mv -f $@.tmp $@
 
 clean:
 	rm -f $(MODULES)
