@@ -753,14 +753,8 @@ function M:start(opts)
             end
             if win then
                 if visibilityChanged then
-                    -- Native merges need no AX destroy or frame change, and a
-                    -- closing window fires SL_EVENT_WINDOW_HIDE immediately —
-                    -- prompt nativeObserver to verify/reconcile this PID now.
+                    -- Native merges need no AX destroy or frame change.
                     Discover.markDirty(win)
-                    if filter and filter.rescan then
-                        local pid = (Util.pidByID and Util.pidByID[id]) or (win.pid and win:pid())
-                        if pid then filter:rescan(pid) end
-                    end
                 else
                     onWindowMoved(win)
                 end
@@ -896,7 +890,10 @@ function M:start(opts)
         local id = win and win:id()
         Util.dlog("event %s %s id=%s", tostring(event), tostring(appName), tostring(id))
         local inFilter = Util.inGetWindows and Util.inGetWindows()
-        if id and isWindowTrulyAlive(id, win, inFilter) then
+        -- nativeObserver only emits destroyed on explicit AXUIElementDestroyed or
+        -- confirmed AXWindows removal — never from hs.window.filter's bogus
+        -- NSRunningApplication drops — so complete destruction immediately.
+        if id and not S.running.nativeObserver and isWindowTrulyAlive(id, win, inFilter) then
             -- hs.window.filter can falsely destroy a running app when
             -- NSRunningApplication transiently fails for its pid. Confirm
             -- liveness before dropping workspace/parking state, clear any
