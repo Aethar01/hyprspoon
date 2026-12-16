@@ -24,4 +24,16 @@ if [ "$(uname -s)" = Darwin ] && command -v pkg-config >/dev/null 2>&1 && pkg-co
         -o "$native_tmp/native_events_test"
     "$native_tmp/native_events_test"
     echo "ok tests/native_events_test.c"
+    clang -std=c11 -O2 -Wall -Wextra $(pkg-config --cflags lua) \
+        tests/native_frames_drag_test.c $(pkg-config --libs lua) \
+        -framework ApplicationServices -framework CoreGraphics -framework CoreFoundation \
+        -o "$native_tmp/native_frames_drag_test"
+    "$native_tmp/native_frames_drag_test"
+    echo "ok tests/native_frames_drag_test.c"
+    clang -std=c11 -O2 -Wall -Wextra $(pkg-config --cflags lua) \
+        tests/native_frames_test.c $(pkg-config --libs lua) \
+        -framework ApplicationServices -framework CoreGraphics -framework CoreFoundation \
+        -o "$native_tmp/native_frames_test"
+    "$native_tmp/native_frames_test"
+    echo "ok tests/native_frames_test.c"
 fi

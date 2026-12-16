@@ -17,6 +17,7 @@ local Restore = require("hyprspoon.restore")
 local Hooks = require("hyprspoon.hooks")
 local Groupbar = require("hyprspoon.groupbar")
 local Scroll = require("hyprspoon.scroll")
+local Master = require("hyprspoon.master")
 local Anim = require("hyprspoon.anim")
 
 -- ---------------------------------------------------------------------------
@@ -105,6 +106,15 @@ end
 -- What each screen last laid out (window IDs + screen frame). Retiles caused
 -- by window set changes are skipped for screens whose signature is unchanged.
 local signatures = {}
+local retileAfterPass = nil
+
+local function invalidate(key)
+    if key then signatures[key] = nil else signatures = {} end
+end
+
+local function isHeld()
+    return spaceMoveTimer ~= nil
+end
 
 local pendingRefocus = nil -- window id to focus once the next retile is done
 local refocusTimer = nil
@@ -192,6 +202,7 @@ local function showMember(leaf, id, key)
     if from == id then return end
     Util.dlog("set %s -> %s", tostring(from), tostring(id))
     passFocus(from, id, leaf.kind == "native")
+    Discover.cancelLayoutCheck(id)
     S.applied[id] = nil
     if key then signatures[key] = nil end
     Border.handOver(from, id)
@@ -585,7 +596,9 @@ local function verifyLayout(win, rect, rectKey, animating)
                 Discover.layoutChecks[id] = nil
                 return
             end
-            local curFrame = win:frame()
+            local frames = Util.native and Util.native("frames")
+            local wsBounds = frames and frames.bounds and frames.bounds({ id })
+            local curFrame = (wsBounds and wsBounds[id]) or win:frame()
             if curFrame and framesMatch(curFrame, rect) then
                 S.applied[id] = rectKey
                 Discover.layoutChecks[id] = nil
@@ -611,12 +624,19 @@ local function verifyLayout(win, rect, rectKey, animating)
     check(1)
 end
 
+local snapNew = {} -- window id -> true for brand-new windows that should snap into their tile
+
+local function markNewWindow(id)
+    if id then snapNew[id] = true end
+end
+
 -- `full` is { id =, rect = } for the workspace's maximized window: it gets
 -- the whole area, while its tile (`rect`) is kept for navigation and for
 -- coming back to. A pseudotiled window gets its own size, centred in its
 -- tile. `opts` (hyprspoon/scroll.lua) can set `duration` in place of the
 -- animation option, and `dx`: start that far along from the tile and ease in.
-local function applyTree(node, rect, byID, full, opts)
+-- `bounds` is an optional WindowServer {[id] = rect} map to avoid per-window AX frame reads.
+local function applyTree(node, rect, byID, full, opts, bounds)
     if not node then return end
 
     -- Remembered so resizing knows each split's and tile's size.
@@ -645,7 +665,10 @@ local function applyTree(node, rect, byID, full, opts)
             local rectKey = string.format("%.0f,%.0f,%.0f,%.0f", rect.x, rect.y, rect.w, rect.h)
             if S.applied[id] == rectKey then return end
             local pending = Discover.layoutChecks[id]
-            if pending and pending.key == rectKey then return end
+            if pending and pending.key == rectKey and not S.instantLayout
+               and S.lastMouseTime <= pending.started then
+                return
+            end
             Discover.cancelLayoutCheck(id)
             local native = Util.native("frames")
             -- setFrame is several accessibility calls and fires windowMoved,
@@ -654,7 +677,7 @@ local function applyTree(node, rect, byID, full, opts)
             -- queue, so the main thread never waits on a busy app for it.
             local moved, resized = true, false
             if not (opts and native) then
-                local f = win:frame()
+                local f = (bounds and bounds[id]) or win:frame()
                 if f then
                     moved = math.abs(f.x - rect.x) > 1 or math.abs(f.y - rect.y) > 1
                     resized = math.abs(f.w - rect.w) > 1 or math.abs(f.h - rect.h) > 1
@@ -664,7 +687,11 @@ local function applyTree(node, rect, byID, full, opts)
             -- one of them changes. Only setFrame animates. hyprspoon.native.frames
             -- makes the same choice itself, off the main thread.
             local duration = opts and opts.duration or Anim.windowDuration()
-            if S.dragState or S.instantLayout or hs.mouse.getButtons().left then duration = 0 end
+            if S.dragState or S.instantLayout or hs.mouse.getButtons().left
+               or (snapNew[id] and not (opts and opts.dx)) then
+                duration = 0
+            end
+            snapNew[id] = nil
             if opts and opts.dx and duration > 0 then
                 moved = true
                 Util.setFrame(win, rect, duration,
@@ -696,33 +723,35 @@ local function applyTree(node, rect, byID, full, opts)
     node.ratio = ratio
 
     if node.split == "vertical" then
-        local usable = math.max(1, rect.w - gap)
-        local first = math.floor(usable * ratio)
+        local g = math.min(gap, math.max(0, rect.w - 2))
+        local usable = math.max(1, rect.w - g)
+        local first = usable > 1 and math.max(1, math.min(usable - 1, math.floor(usable * ratio))) or 1
 
         local aRect = hs.geometry.rect(rect.x, rect.y, first, rect.h)
         local bRect = hs.geometry.rect(
-            rect.x + first + gap,
+            rect.x + first + g,
             rect.y,
-            usable - first,
+            math.max(1, usable - first),
             rect.h
         )
 
-        applyTree(node.a, aRect, byID, full, opts)
-        applyTree(node.b, bRect, byID, full, opts)
+        applyTree(node.a, aRect, byID, full, opts, bounds)
+        applyTree(node.b, bRect, byID, full, opts, bounds)
     else
-        local usable = math.max(1, rect.h - gap)
-        local first = math.floor(usable * ratio)
+        local g = math.min(gap, math.max(0, rect.h - 2))
+        local usable = math.max(1, rect.h - g)
+        local first = usable > 1 and math.max(1, math.min(usable - 1, math.floor(usable * ratio))) or 1
 
         local aRect = hs.geometry.rect(rect.x, rect.y, rect.w, first)
         local bRect = hs.geometry.rect(
             rect.x,
-            rect.y + first + gap,
+            rect.y + first + g,
             rect.w,
-            usable - first
+            math.max(1, usable - first)
         )
 
-        applyTree(node.a, aRect, byID, full, opts)
-        applyTree(node.b, bRect, byID, full, opts)
+        applyTree(node.a, aRect, byID, full, opts, bounds)
+        applyTree(node.b, bRect, byID, full, opts, bounds)
     end
 end
 
@@ -848,8 +877,20 @@ end
 -- `onlyScreenUUID` limits the pass to one screen (resizes, swaps and split
 -- flips only ever affect the layout of the window's own screen).
 local function tileNow(onlyIfChanged, onlyScreenUUID)
-    if not S.tilingEnabled or S.applyingLayout or not S.running.windowFilter
-       or spaceMoveTimer then
+    if not S.tilingEnabled or not S.running.windowFilter or spaceMoveTimer then
+        return
+    end
+    if S.applyingLayout then
+        -- A layout request arriving mid-pass (e.g. from a synchronous event or
+        -- workspace switch) must not be dropped silently; run it right after.
+        if retileAfterPass then
+            retileAfterPass.onlyIfChanged = retileAfterPass.onlyIfChanged and (onlyIfChanged == true)
+            if retileAfterPass.onlyScreenUUID ~= onlyScreenUUID then
+                retileAfterPass.onlyScreenUUID = nil
+            end
+        else
+            retileAfterPass = { onlyIfChanged = onlyIfChanged == true, onlyScreenUUID = onlyScreenUUID }
+        end
         return
     end
 
@@ -862,51 +903,83 @@ local function tileNow(onlyIfChanged, onlyScreenUUID)
     local byScreen = Discover.windowsByScreen(onlyScreenUUID)
 
     for _, screen in ipairs(hs.screen.allScreens()) do
-        local windows = byScreen[screen:getUUID()] or {}
-
-        local key = #windows > 0 and Tree.keyForScreen(screen)
-        if key and not S.untiled[key] then
-            local usableFrame = inset(screen:frame(), S.cfg.tiling.outerGap)
-            local scale = Spaces.layoutScale(key)
-            if scale and scale > 0 and scale < 1 then
-                usableFrame = hs.geometry.rect(
-                    usableFrame.x + usableFrame.w * (1 - scale) / 2,
-                    usableFrame.y + usableFrame.h * (1 - scale) / 2,
-                    usableFrame.w * scale,
-                    usableFrame.h * scale)
+        local uuid = screen:getUUID()
+        if onlyScreenUUID and uuid ~= onlyScreenUUID then goto nextScreen end
+        local windows = byScreen[uuid] or {}
+        local key = Tree.keyForScreen(screen)
+        if not key or S.untiled[key] then goto nextScreen end
+        if #windows == 0 then
+            -- Never keep a stale signature or pending verification for an
+            -- emptied workspace: if the same window returns later (from
+            -- minimize, hide, or unpark), tileNow(true) must lay it out again.
+            signatures[key] = nil
+            for id in pairs(Tree.collectIDs(S.trees[key])) do
+                Discover.cancelLayoutCheck(id)
             end
-
-            local ids = {}
-            for i, win in ipairs(windows) do ids[i] = win:id() end
-            local scrolling = Scroll.enabled(key)
-            local base = key .. "|" .. table.concat(ids, ",") .. "|"
-                .. string.format("%.0f,%.0f,%.0f,%.0f",
-                    usableFrame.x, usableFrame.y, usableFrame.w, usableFrame.h)
-            local signature = base .. (scrolling and Scroll.signature(key) or "")
-
-            if not (onlyIfChanged and signatures[key] == signature) then
-                changed = true
-                signatures[key] = signature
-                local tree, byID = reconcileTree(key, windows)
-                -- The maximized window left the tree (moved, floated). One not
-                -- seen at all may only not be found yet (an app after a
-                -- reload); a closed one is forgotten as it closes.
-                local maxID = S.maximized[key]
-                if maxID and not byID[maxID] and S.openIDs[maxID] and not Tree.treeContains(tree, maxID) then
-                    S.maximized[key], S.filled[key], maxID = nil, nil, nil
-                    Border.sync()
+            -- If a solo group's shown member closed, its surviving members are
+            -- parked (groupHidden) and excluded from `windows`. Run the pass so
+            -- reconcileTree promotes and unparks the next member.
+            local promote = false
+            for _, leaf in ipairs(Tree.leaves(S.trees[key])) do
+                if leaf.kind == "group" and leaf.members and #leaf.members > 1 then
+                    local id = leaf.windowID
+                    if not S.openIDs[id] and not S.fullscreen[id] and not S.offSpace[id] then
+                        for _, m in ipairs(leaf.members) do
+                            if m ~= id and S.openIDs[m] then promote = true break end
+                        end
+                    end
                 end
-                local fullRect = S.filled[key] and screen:frame() or usableFrame
-                local full = maxID and { id = maxID, rect = fullRect } or nil
-                if scrolling then
-                    Scroll.arrange(key, tree, usableFrame, screen, byID, full)
-                    -- As scrolled to: new windows can move the view.
-                    signatures[key] = base .. Scroll.signature(key)
-                elseif not captureTree(key, screen, tree, usableFrame, byID, full) then
-                    applyTree(tree, usableFrame, byID, full)
-                end
+                if promote then break end
+            end
+            if not promote then goto nextScreen end
+        end
+
+        local usableFrame = inset(screen:frame(), S.cfg.tiling.outerGap)
+        local scale = Spaces.layoutScale(key)
+        if scale and scale > 0 and scale < 1 then
+            usableFrame = hs.geometry.rect(
+                usableFrame.x + usableFrame.w * (1 - scale) / 2,
+                usableFrame.y + usableFrame.h * (1 - scale) / 2,
+                usableFrame.w * scale,
+                usableFrame.h * scale)
+        end
+
+        local ids = {}
+        for i, win in ipairs(windows) do ids[i] = win:id() end
+        local scrolling = Scroll.enabled(key)
+        local masterMode = not scrolling and Master.mode(key) or nil
+        local base = key .. "|" .. table.concat(ids, ",") .. "|"
+            .. string.format("%.0f,%.0f,%.0f,%.0f",
+                usableFrame.x, usableFrame.y, usableFrame.w, usableFrame.h)
+        local signature = base .. (scrolling and Scroll.signature(key) or (masterMode and Master.signature(key) or ""))
+
+        if not (onlyIfChanged and signatures[key] == signature) then
+            changed = true
+            signatures[key] = signature
+            local tree, byID = reconcileTree(key, windows)
+            -- The maximized window left the tree (moved, floated). One not
+            -- seen at all may only not be found yet (an app after a
+            -- reload); a closed one is forgotten as it closes.
+            local maxID = S.maximized[key]
+            if maxID and not byID[maxID] and S.openIDs[maxID] and not Tree.treeContains(tree, maxID) then
+                S.maximized[key], S.filled[key], maxID = nil, nil, nil
+                Border.sync()
+            end
+            local fullRect = S.filled[key] and screen:frame() or usableFrame
+            local full = maxID and { id = maxID, rect = fullRect } or nil
+            if scrolling then
+                Scroll.arrange(key, tree, usableFrame, screen, byID, full)
+                -- As scrolled to: new windows can move the view.
+                signatures[key] = base .. Scroll.signature(key)
+            elseif masterMode then
+                Master.arrange(key, tree, usableFrame, screen, byID, full)
+            elseif not captureTree(key, screen, tree, usableFrame, byID, full) then
+                local nativeFrames = Util.native("frames")
+                local bounds = nativeFrames and nativeFrames.bounds and nativeFrames.bounds(ids) or nil
+                applyTree(tree, usableFrame, byID, full, nil, bounds)
             end
         end
+        ::nextScreen::
     end
     end
 
@@ -948,6 +1021,12 @@ local function tileNow(onlyIfChanged, onlyScreenUUID)
             refocus()
         end)
     end
+
+    local again = retileAfterPass
+    retileAfterPass = nil
+    if again then
+        tileNow(again.onlyIfChanged, again.onlyScreenUUID)
+    end
 end
 
 local BSP_RETILE_DELAY = 0.06
@@ -957,8 +1036,11 @@ local BSP_RETILE_DELAY = 0.06
 -- Anything else can be placed the moment it appears.
 local function mayBeTab(win)
     local id, pid = win:id(), win:pid()
-    local f = win:frame()
-    if not id or not pid or not f then return false end
+    if not id or not pid then return false end
+    local frames = Util.native and Util.native("frames")
+    local wsBounds = frames and frames.bounds and frames.bounds({ id })
+    local f = (wsBounds and wsBounds[id]) or win:frame()
+    if not f then return false end
     for _, other in ipairs(Util.managedWindows()) do
         local oid = other:id()
         local opid = oid and (Util.pidByID[oid] or other:pid())
@@ -975,9 +1057,11 @@ local BSP_TAB_SETTLE = 0.15
 local retileTimer = nil
 local retilePending = false
 local retileForce = false
+local retileHold = false
 
 local function retileFlush()
     retileTimer = nil
+    retileHold = false
     if not retilePending then return end
     local force = retileForce
     retilePending, retileForce = false, false
@@ -1007,6 +1091,7 @@ local function scheduleRetile(force, immediate, delay)
 
     local now = hs.timer.secondsSinceEpoch()
     local due = now + (delay or BSP_RETILE_DELAY)
+    if delay then retileHold = true end
 
     if immediate and not force and not retileTimer then
         tileNow(true)
@@ -1034,22 +1119,57 @@ end
 -- takes it in as allowed, as a Space switch does too: both retile behind
 -- the usual delay, while the window sits where the app opened it.
 local justCreated = {}
+local recentCreated = {} -- window id -> timestamp from SL_EVENT_WINDOW_CREATE
 local CREATED_FOR = 1
 
 local function flushRetile()
     if not (retileTimer and retilePending) then return end
     retileTimer:stop()
     retileTimer = nil
+    retileHold = false
     retileFlush()
 end
 
--- Any window being created (menus, tooltips) lands here, so only a pending
--- retile looks it up.
+-- True when WindowServer recently reported SL_EVENT_WINDOW_CREATE for `id`,
+-- distinguishing a brand-new window arriving via windowAllowed/windowVisible
+-- from an existing window arriving on a Space switch.
+local function wasRecentlyCreated(id)
+    local at = id and recentCreated[id]
+    if not at then return false end
+    local now = hs.timer.secondsSinceEpoch()
+    if now - at > CREATED_FOR then
+        recentCreated[id] = nil
+        return false
+    end
+    return true
+end
+
+-- Flushes a coalescing retile immediately for a confirmed new non-tab window
+-- (even if an earlier focus/close already armed retileTimer), without breaking
+-- an active tab-swap hold.
+local function windowArrivedNow(win)
+    if not win or retileHold then return end
+    local id = win:id()
+    if id then
+        justCreated[id] = { pid = win:pid(), at = hs.timer.secondsSinceEpoch() }
+    end
+    flushRetile()
+end
+
+-- Any window being created (menus, tooltips) lands here, so recording its
+-- timestamp is O(1) with no AX calls; only a pending retile looks it up now.
 local function windowCreated(id)
+    if not id then return end
+    local now = hs.timer.secondsSinceEpoch()
+    recentCreated[id] = now
+    for rid, at in pairs(recentCreated) do
+        if now - at > CREATED_FOR then recentCreated[rid] = nil end
+    end
     if not (retileTimer and retilePending) then return end
     local win = Util.windowFor(id)
     if not win or mayBeTab(win) then return end
-    justCreated[id] = { pid = win:pid(), at = hs.timer.secondsSinceEpoch() }
+    snapNew[id] = true
+    justCreated[id] = { pid = win:pid(), at = now }
     flushRetile()
 end
 
@@ -1244,6 +1364,7 @@ end
 -- Cancels the pending retile and recheck (reload, shutdown).
 local function stop()
     Scroll.stop()
+    if Master.stop then Master.stop() end
     S.presel = nil
     showPresel()
     if retileTimer then retileTimer:stop() end
@@ -1251,10 +1372,13 @@ local function stop()
     if waitTimer then waitTimer:stop() waitTimer = nil end
     if spaceMoveTimer then spaceMoveTimer:stop() spaceMoveTimer = nil end
     if S.recheckTimer then S.recheckTimer:stop() S.recheckTimer = nil end
-    retileTimer, retilePending, retileForce = nil, false, false
+    retileTimer, retilePending, retileForce, retileHold = nil, false, false, false
+    retileAfterPass = nil
     signatures = {}
     pseudoRuled = {}
     justCreated = {}
+    recentCreated = {}
+    snapNew = {}
     captureTiled = {}
     retileSerial = {}
     retileAt = {}
@@ -1264,11 +1388,15 @@ local function forget(id)
     if id then
         pseudoRuled[id] = nil
         justCreated[id] = nil
+        recentCreated[id] = nil
+        snapNew[id] = nil
     end
 end
 
 M.stop = stop
 M.forget = forget
+M.invalidate = invalidate
+M.isHeld = isHeld
 M.tileNow = tileNow
 M.layOut = layOut
 M.applyTree = applyTree
@@ -1279,6 +1407,9 @@ M.BSP_TAB_SETTLE = BSP_TAB_SETTLE
 M.BSP_SETTLE = BSP_SETTLE
 M.scheduleRetile = scheduleRetile
 M.windowCreated = windowCreated
+M.wasRecentlyCreated = wasRecentlyCreated
+M.markNewWindow = markNewWindow
+M.windowArrivedNow = windowArrivedNow
 M.snapshotChanged = snapshotChanged
 M.windowGone = windowGone
 M.scheduleRecheck = scheduleRecheck

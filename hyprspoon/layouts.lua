@@ -20,8 +20,8 @@ local S = require("hyprspoon.state")
 -- the workspaces it asks.
 local function spaces() return require("hyprspoon.spaces") end
 
-M.names = { "bsp", "scrolling" }
-M.aliases = { dwindle = "bsp", scroll = "scrolling" }
+M.names = { "bsp", "scrolling", "master", "monocle" }
+M.aliases = { dwindle = "bsp", scroll = "scrolling", stack = "master", full = "monocle" }
 
 -- The registered name `name` stands for, or nil.
 function M.known(name)

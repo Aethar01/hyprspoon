@@ -261,9 +261,16 @@ end
 
 -- Retiles asked for, by token: called once their overlay is up (or not).
 local pending = {}
+local pendingTimers = {}
 local readyHooked = nil
+local RETILE_READY_TIMEOUT = 1.5
 
 local function ready(token, up)
+    local timer = pendingTimers[token]
+    if timer then
+        timer:stop()
+        pendingTimers[token] = nil
+    end
     local done = pending[token]
     pending[token] = nil
     if done then done(up) end
@@ -306,6 +313,12 @@ function M.retile(screen, tiles, done)
     })
     if not token then return false end
     pending[token] = done
+    if hs and hs.timer and hs.timer.doAfter then
+        pendingTimers[token] = hs.timer.doAfter(RETILE_READY_TIMEOUT, function()
+            pendingTimers[token] = nil
+            ready(token, false)
+        end)
+    end
     return true
 end
 
@@ -480,6 +493,8 @@ end
 function M.stop()
     M.cancelHome()
     if wallpaperTimer then wallpaperTimer:stop() wallpaperTimer = nil end
+    for _, t in pairs(pendingTimers) do t:stop() end
+    pendingTimers = {}
     pending = {}
     pan = nil
     panShownUntil = 0

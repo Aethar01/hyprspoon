@@ -831,6 +831,44 @@ static void placeWindow(CGRect frame, double scale) {
     placed = frame;
 }
 
+// Watchdog caps so a stalled capture, spring, or refresh loop can never
+// leave an overlay stuck covering real windows.
+#define MAX_SLIDE_DURATION 2.5
+#define MAX_RETILE_DURATION 2.5
+#define MAX_FADE_DURATION 1.0
+
+// Per-monitor overlay slots for independent workspace slides (`run()`), so
+// switching or retiling on one display never cancels an animation on another.
+#define MAX_SLIDE_SLOTS 4
+typedef struct {
+    char monitor[MONITOR_ID_MAX];
+    uint32_t wid;
+    CAContext *context;
+    CALayer *root;
+    CGRect placed;
+    double placedScale;
+    bool shown;
+    unsigned generation;
+    unsigned settling;
+    dispatch_source_t settled;
+} SlideSlot;
+static SlideSlot slideSlots[MAX_SLIDE_SLOTS];
+static char primaryMonitor[MONITOR_ID_MAX] = "";
+
+static bool anyOverlayShown(void) {
+    if (shown) return true;
+    for (int i = 0; i < MAX_SLIDE_SLOTS; i++) {
+        if (slideSlots[i].shown) return true;
+    }
+    return false;
+}
+
+static void syncOverlayVisibility(void) {
+    bool any = anyOverlayShown();
+    bool prev = atomic_exchange(&overlayShown, any);
+    if (prev != any && visibility) dispatch_source_merge_data(visibility, 1);
+}
+
 static void orderWindow(bool in) {
     if (in == shown) return;
     CFTypeRef t = SLSTransactionCreate(cid);
@@ -844,20 +882,71 @@ static void orderWindow(bool in) {
     SLSTransactionCommit(t, 0);
     CFRelease(t);
     shown = in;
-    atomic_store(&overlayShown, in);
-    if (visibility) dispatch_source_merge_data(visibility, 1);
+    bool any = anyOverlayShown();
+    bool prev = atomic_exchange(&overlayShown, any);
+    if (prev != any && visibility) dispatch_source_merge_data(visibility, 1);
 }
 
-// Takes the slide's layers down, in a transaction of their own, flushed,
+// Takes a root layer's sublayers down in a transaction of their own, flushed,
 // before they're released (see border.m's releaseAll).
-static void clearLayers(void) {
+static void clearLayerTree(CALayer *targetRoot) {
+    if (!targetRoot) return;
     beginChanges();
-    for (CALayer *layer in [[root.sublayers copy] autorelease]) {
+    for (CALayer *layer in [[targetRoot.sublayers copy] autorelease]) {
         [layer removeAllAnimations];
         for (CALayer *sub in layer.sublayers) [sub removeAllAnimations];
         [layer removeFromSuperlayer];
     }
     commitChanges();
+}
+
+static void clearLayers(void) {
+    clearLayerTree(root);
+}
+
+static void sweepExpiredCaches(void);
+
+static void finishSlot(SlideSlot *slot) {
+    if (!slot || slot->settling != slot->generation) return;
+    clearLayerTree(slot->root);
+    slideOrderOverlay(slot->wid, &slot->shown, false, OVERLAY_LEVEL);
+    syncOverlayVisibility();
+    sweepExpiredCaches();
+}
+
+static void cancelSlotForMonitor(const char *monitor) {
+    if (!monitor || !monitor[0]) return;
+    for (int i = 0; i < MAX_SLIDE_SLOTS; i++) {
+        if (slideSlots[i].shown && sameMonitor(slideSlots[i].monitor, monitor)) {
+            slideSlots[i].generation++;
+            if (slideSlots[i].settled) {
+                dispatch_source_set_timer(slideSlots[i].settled, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+            }
+            clearLayerTree(slideSlots[i].root);
+            slideOrderOverlay(slideSlots[i].wid, &slideSlots[i].shown, false, OVERLAY_LEVEL);
+            syncOverlayVisibility();
+        }
+    }
+}
+
+static SlideSlot *slotForMonitor(const char *monitor) {
+    int freeIdx = -1, idleIdx = -1;
+    for (int i = 0; i < MAX_SLIDE_SLOTS; i++) {
+        if (slideSlots[i].wid && sameMonitor(slideSlots[i].monitor, monitor)) return &slideSlots[i];
+        if (!slideSlots[i].wid && freeIdx < 0) freeIdx = i;
+        if (!slideSlots[i].shown && idleIdx < 0) idleIdx = i;
+    }
+    int idx = freeIdx >= 0 ? freeIdx : (idleIdx >= 0 ? idleIdx : 0);
+    SlideSlot *slot = &slideSlots[idx];
+    if (!slot->wid) {
+        slot->wid = newOverlay(cid, &slot->context, &slot->root);
+        if (!slot->wid) return NULL;
+        slot->settled = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+        dispatch_source_set_event_handler(slot->settled, ^{ finishSlot(slot); });
+        dispatch_resume(slot->settled);
+    }
+    copyMonitor(slot->monitor, monitor);
+    return slot;
 }
 
 // A layer showing `p` where it was on screen, relative to `frame`, moved
@@ -899,8 +988,6 @@ static Motion slideMotion = { false, 0.2, 0.6, 800, 38 };
 static void dropBeneath(void);
 static void keepGone(void);
 
-static void sweepExpiredCaches(void);
-
 static void finish(void *unused) {
     (void)unused;
     if (settling != generation) return;
@@ -911,10 +998,12 @@ static void finish(void *unused) {
         fadingOut = true;
         beginChanges();
         CABasicAnimation *fade = animate(retileFade, opacityKey, @1.0, @0.0, 0);
+        double fadeDur = isfinite(fade.duration) ? fmin(MAX_FADE_DURATION, fmax(0, fade.duration)) : 0.2;
+        fade.duration = fadeDur;
         root.opacity = 0;
         [root addAnimation:fade forKey:opacityKey];
         commitChanges();
-        dispatch_source_set_timer(settled, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fade.duration * NSEC_PER_SEC)),
+        dispatch_source_set_timer(settled, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fadeDur * NSEC_PER_SEC)),
             DISPATCH_TIME_FOREVER, 0);
         return;
     }
@@ -949,6 +1038,8 @@ static CGPoint planeAt(double progress) {
 // (0: as the switch starts). False if there's nothing to show.
 static bool build(Slide s, double progress) {
     if (!wid && !makeWindow()) return false;
+    cancelSlotForMonitor(s.monitor);
+    copyMonitor(primaryMonitor, s.monitor);
     generation++;
     clearLayers();
     plane = nil;
@@ -1021,13 +1112,82 @@ static void settle(double to, double velocity) {
         duration = a.duration;
     }
     commitChanges();
+    if (!isfinite(duration) || duration < 0) duration = 0;
+    if (duration > MAX_SLIDE_DURATION) duration = MAX_SLIDE_DURATION;
     settling = generation;
     dispatch_source_set_timer(settled, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(duration * NSEC_PER_SEC)),
         DISPATCH_TIME_FOREVER, 0);
 }
 
 static void run(Slide s) {
-    if (build(s, 0)) settle(1, 0);
+    // Take down any primary overlay only if it is on this same monitor so
+    // animations on other displays continue undisturbed.
+    if (shown && sameMonitor(primaryMonitor, s.monitor)) {
+        generation++;
+        fadingOut = false;
+        shownCount = 0;
+        plane = nil;
+        if (settled) dispatch_source_set_timer(settled, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        clearLayers();
+        orderWindow(false);
+        dropBeneath();
+    }
+    Shot *out = s.out ? pictureFor(s.monitor, s.out) : NULL;
+    Shot *into = s.into ? pictureFor(s.monitor, s.into) : NULL;
+    if (!out && !into) {
+        cancelSlotForMonitor(s.monitor);
+        return;
+    }
+    SlideSlot *slot = slotForMonitor(s.monitor);
+    if (!slot) {
+        if (build(s, 0)) settle(1, 0);
+        return;
+    }
+    slot->generation++;
+    clearLayerTree(slot->root);
+    CGRect display = validRect(s.fullFrame) ? s.fullFrame : displayHolding(s.frame);
+    CGPoint delta = CGPointMake(s.toward.x * s.frame.size.width, s.toward.y * s.frame.size.height);
+    CGPoint end = CGPointMake(-delta.x, -delta.y);
+    double length = hypot(delta.x, delta.y);
+    double duration = 0;
+
+    beginChanges();
+    slot->root.opacity = 1;
+    slot->root.frame = (CGRect){ CGPointZero, s.frame.size };
+    slot->root.backgroundColor = NULL;
+    if (s.backdrop) {
+        Shot *wall = wallpaperFor(s.monitor, display);
+        if (!wall) wall = takeWallpaper(s.monitor, display, s.wallpaperPath);
+        if (wall) [slot->root addSublayer:pictureLayer(wall, s.frame, display, CGPointZero)];
+        else slot->root.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    }
+    Shot *still = s.still ? pictureFor(s.monitor, s.still) : NULL;
+    if (still) [slot->root addSublayer:pictureLayer(still, s.frame, display, CGPointZero)];
+
+    CALayer *p = [CALayer layer];
+    p.frame = slot->root.bounds;
+    p.anchorPoint = CGPointZero;
+    p.position = end;
+    if (out) [p addSublayer:pictureLayer(out, s.frame, display, CGPointZero)];
+    if (into) [p addSublayer:pictureLayer(into, s.frame, display, delta)];
+    if (length >= 1) {
+        CGPoint zero = CGPointZero;
+        CABasicAnimation *a = animate(s.motion, positionKey,
+            [NSValue valueWithBytes:&zero objCType:@encode(CGPoint)],
+            [NSValue valueWithBytes:&end objCType:@encode(CGPoint)], 0);
+        duration = isfinite(a.duration) ? fmin(MAX_SLIDE_DURATION, fmax(0, a.duration)) : 0.2;
+        a.duration = duration;
+        [p addAnimation:a forKey:slideKey];
+    }
+    [slot->root addSublayer:p];
+    commitChanges();
+
+    slidePlaceOverlay(slot->wid, &slot->placed, &slot->placedScale, s.frame, s.scale);
+    slideOrderOverlay(slot->wid, &slot->shown, true, OVERLAY_LEVEL);
+    syncOverlayVisibility();
+    slot->settling = slot->generation;
+    dispatch_source_set_timer(slot->settled, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(duration * NSEC_PER_SEC)),
+        DISPATCH_TIME_FOREVER, 0);
 }
 
 
@@ -1094,20 +1254,26 @@ static bool live[MAX_TILES];
 static char retileMonitor[MONITOR_ID_MAX] = "";
 static CGRect retileFrame;
 static double popScale = 0.8, retileHold = 0.05;
-static double retileEnds = 0; // when it's taken down (CFAbsoluteTime)
+static double retileStarted = 0; // hard watchdog origin (CFAbsoluteTime)
+static double retileEnds = 0;    // when it's taken down (CFAbsoluteTime)
 static int refreshes = 0;
 static dispatch_source_t refresher = NULL;
 static dispatch_source_t popInTimer = NULL;
 static unsigned popGeneration = 0;
 
-// Takes the retile down no sooner than `seconds` from now.
+// Takes the retile down no sooner than `seconds` from now, capped by
+// MAX_RETILE_DURATION from `retileStarted` so a stalled capture/refresh can
+// never keep the overlay stuck on screen.
 static void endNoSooner(double seconds) {
     if (fadingOut || !settled || slideIsStopping()) return;
-    double at = CFAbsoluteTimeGetCurrent() + seconds;
+    double now = CFAbsoluteTimeGetCurrent();
+    if (!isfinite(seconds) || seconds < 0) seconds = 0;
+    double cap = (retileStarted > 0 ? retileStarted : now) + MAX_RETILE_DURATION;
+    double at = fmin(cap, now + seconds);
     if (at <= retileEnds) return;
     retileEnds = at;
     settling = generation;
-    dispatch_source_set_timer(settled, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fmax(0, seconds) * NSEC_PER_SEC)),
+    dispatch_source_set_timer(settled, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fmax(0, at - now) * NSEC_PER_SEC)),
         DISPATCH_TIME_FOREVER, 0);
 }
 
@@ -1743,13 +1909,16 @@ static bool retile(const char *monitor, CGRect frame, CGRect fullFrame, const ch
     Shot *covered = !carry && underCount > 0 ? beneathPicture(under, underCount) : NULL;
 
     if (!carry) {
+        cancelSlotForMonitor(monitor);
         keepGone();
         generation++;
         clearLayers();
         plane = nil;
+        retileStarted = CFAbsoluteTimeGetCurrent();
         retileEnds = 0;
         glideEnds = 0;
     }
+    copyMonitor(primaryMonitor, monitor);
     retileGeneration = generation;
     copyMonitor(retileMonitor, monitor);
     retileFrame = frame;
@@ -2741,6 +2910,15 @@ static int l_stop(lua_State *L) {
             clearLayers();
             orderWindow(false);
             dropBeneath();
+            for (int i = 0; i < MAX_SLIDE_SLOTS; i++) {
+                slideSlots[i].generation++;
+                if (slideSlots[i].settled) {
+                    dispatch_source_set_timer(slideSlots[i].settled, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+                }
+                clearLayerTree(slideSlots[i].root);
+                slideOrderOverlay(slideSlots[i].wid, &slideSlots[i].shown, false, OVERLAY_LEVEL);
+            }
+            syncOverlayVisibility();
             overviewStopNow();
         });
     }
@@ -2873,6 +3051,18 @@ static void releaseAll(void) {
         wid = 0;
         placed = CGRectZero;
         placedScale = 0;
+    }
+    for (int i = 0; i < MAX_SLIDE_SLOTS; i++) {
+        slideSlots[i].generation++;
+        if (slideSlots[i].settled) {
+            dispatch_source_cancel(slideSlots[i].settled);
+            dispatch_release(slideSlots[i].settled);
+            slideSlots[i].settled = NULL;
+        }
+        clearLayerTree(slideSlots[i].root);
+        slideReleaseOverlay(&slideSlots[i].wid, &slideSlots[i].context, &slideSlots[i].root,
+            &slideSlots[i].shown, &slideSlots[i].placed, &slideSlots[i].placedScale);
+        slideSlots[i].monitor[0] = '\0';
     }
     for (int i = 0; i < MAX_PICTURES; i++) dropPicture(&pictures[i]);
     for (int i = 0; i < wallpaperCount; i++) dropPicture(&wallpapers[i]);

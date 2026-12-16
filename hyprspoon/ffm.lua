@@ -59,6 +59,18 @@ local function resyncFocus()
     Focus.invalidateWindowCache()
 end
 
+local function reconcileAfterWake(forceRetile)
+    if locked or not S.running.windowFilter then return end
+    local fixed = 0
+    local Tracker = package.loaded["hyprspoon.tracker"]
+    if Tracker and Tracker.reconcile then fixed = fixed + (Tracker.reconcile() or 0) end
+    if Spaces.reconcile then fixed = fixed + (Spaces.reconcile() or 0) end
+    if forceRetile or fixed > 0 then
+        local Layout = package.loaded["hyprspoon.layout"]
+        if Layout and Layout.scheduleRetile then Layout.scheduleRetile(true) end
+    end
+end
+
 local function unlock()
     locked = false
     if hover then hover.forget() end
@@ -66,6 +78,8 @@ local function unlock()
     for i, delay in ipairs({ 0.5, 1.5, 3 }) do
         resyncTimers[i] = hs.timer.doAfter(delay, resyncFocus)
     end
+    resyncTimers[#resyncTimers + 1] = hs.timer.doAfter(0.6, function() reconcileAfterWake(true) end)
+    resyncTimers[#resyncTimers + 1] = hs.timer.doAfter(2.0, function() reconcileAfterWake(false) end)
 end
 
 -- Whether the pointer is over a menu or popup rather than the window
@@ -230,6 +244,10 @@ local function onSessionEvent(event)
         snapshotDropped()
         ffmPending = nil
         stopResync()
+        if S.dragState then
+            local Mouse = package.loaded["hyprspoon.mouse"]
+            if Mouse and Mouse.stop then Mouse.stop() end
+        end
     elseif event == w.screensDidUnlock or event == w.sessionDidBecomeActive
        or event == w.systemDidWake or event == w.screensDidWake then
         -- Waking shows the lock screen first; stay paused until it's gone.

@@ -393,11 +393,15 @@ test("cycleLayout and setLayout switch the focused workspace's layout, retile an
     assert(tiles == 1 and back == 0 and #timers > saves, "retiled, and a save is waiting")
     assert(alerts[#alerts] == "Workspace 1 layout: scrolling")
     Actions.cycleLayout()
-    assert(S.layouts.ws1 == "bsp" and not Scroll.enabled("ws1"))
+    assert(S.layouts.ws1 == "master" and not Scroll.enabled("ws1"))
     assert(tiles == 2 and back == 1, "columns out of sight are brought back")
+    Actions.cycleLayout()
+    assert(S.layouts.ws1 == "monocle" and tiles == 3)
+    Actions.cycleLayout()
+    assert(S.layouts.ws1 == "bsp" and tiles == 4)
     Actions.setLayout("scrolling")
     Actions.setLayout("scroll")
-    assert(S.layouts.ws1 == "scrolling" and tiles == 3, "the same layout again changes nothing")
+    assert(S.layouts.ws1 == "scrolling" and tiles == 5, "the same layout again changes nothing")
     assert(not pcall(Actions.setLayout, "spiral") and S.layouts.ws1 == "scrolling")
 
     Layout.tileNow, Scroll.bringBack = tileNow, bringBack

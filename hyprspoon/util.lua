@@ -95,30 +95,35 @@ local function windowKind(win)
     local id = win:id()
     if not id then return "ignored" end
     if windowKinds[id] then return windowKinds[id] end
+    local now = hs and hs.timer and hs.timer.secondsSinceEpoch and hs.timer.secondsSinceEpoch()
     local retryAt = windowKindRetry[id]
-    if retryAt and hs and hs.timer and hs.timer.secondsSinceEpoch
-       and hs.timer.secondsSinceEpoch() < retryAt then
+    if retryAt and now and now < retryAt then
+        return "ignored"
+    end
+    local subrole = win:subrole()
+    if not subrole or subrole == "" then
+        -- Busy app or half-initialized window: retry later instead of
+        -- permanently caching it as ignored.
+        if now then windowKindRetry[id] = now + WINDOW_KIND_BACKOFF end
         return "ignored"
     end
     local kind = "standard"
-    if win:subrole() ~= "AXStandardWindow" then
-        local ok, dialog = pcall(function()
+    if subrole ~= "AXStandardWindow" then
+        local ok, result = pcall(function()
             local ax = hs.axuielement.windowElement(win)
-            if not ax then return false end
-            return ax:attributeValue("AXCloseButton") ~= nil
+            if not ax then return nil end
+            return (ax:attributeValue("AXCloseButton") ~= nil
                 or ax:attributeValue("AXModal") == true
                 or ax:attributeValue("AXDefaultButton") ~= nil
-                or ax:attributeValue("AXCancelButton") ~= nil
+                or ax:attributeValue("AXCancelButton") ~= nil) and "subwindow" or "ignored"
         end)
-        -- Unreadable (a busy app): back off briefly instead of blocking every
-        -- managedWindows() call in a tight loop.
-        if not ok then
-            if hs and hs.timer and hs.timer.secondsSinceEpoch then
-                windowKindRetry[id] = hs.timer.secondsSinceEpoch() + WINDOW_KIND_BACKOFF
-            end
+        -- Unreadable (a busy app or AX unavailable): back off briefly instead
+        -- of blocking every managedWindows() call or permanently ignoring it.
+        if not ok or result == nil then
+            if now then windowKindRetry[id] = now + WINDOW_KIND_BACKOFF end
             return "ignored"
         end
-        kind = dialog and "subwindow" or "ignored"
+        kind = result
     end
     windowKindRetry[id] = nil
     windowKinds[id] = kind
@@ -128,14 +133,18 @@ end
 -- The rules (S.cfg.rules) matching a window, merged into one table: later
 -- matches override earlier ones. Worked out once per window.
 local windowRules = {} -- window id -> merged rule
+local titleRuleApplied = {} -- window id -> true once a title rule has matched
 local MATCHERS = { app = true, title = true, role = true, subrole = true }
 
--- Borders can read rules before the title settles; those reads must not
--- populate the cache that placement and workspace assignment share.
-local function rulesFor(win, uncached)
-    local id = win:id()
-    if id and windowRules[id] then return windowRules[id] end
-    local out = {}
+local function hasTitleRules()
+    for _, rule in ipairs((S.cfg and S.cfg.rules) or {}) do
+        if rule.title then return true end
+    end
+    return false
+end
+
+local function evaluateRules(win)
+    local out, matchedTitle = {}, false
     local rules = S.cfg.rules or {}
     if #rules > 0 then
         local app = win:application()
@@ -157,13 +166,39 @@ local function rulesFor(win, uncached)
                 match = ok and hit ~= nil
             end
             if match then
+                if rule.title then matchedTitle = true end
                 for k, v in pairs(rule) do
                     if not MATCHERS[k] then out[k] = v end
                 end
             end
         end
     end
-    if id and not uncached then windowRules[id] = out end
+    return out, matchedTitle
+end
+
+-- Borders can read rules before the title settles; those reads must not
+-- populate the cache that placement and workspace assignment share.
+local function rulesFor(win, uncached)
+    local id = win:id()
+    if id and windowRules[id] then return windowRules[id] end
+    local out, matchedTitle = evaluateRules(win)
+    if id and not uncached then
+        windowRules[id] = out
+        if matchedTitle then titleRuleApplied[id] = true end
+    end
+    return out
+end
+
+-- Re-evaluates title-based rules once when a window's title settles after
+-- opening (e.g. Electron/browser popouts that open with an empty title).
+-- Returns the newly matched merged rule if a title rule matched for the first time.
+local function reevaluateTitleRules(win)
+    local id = win and win:id()
+    if not id or titleRuleApplied[id] or not hasTitleRules() then return nil end
+    local out, matchedTitle = evaluateRules(win)
+    if not matchedTitle then return nil end
+    titleRuleApplied[id] = true
+    windowRules[id] = out
     return out
 end
 
@@ -173,8 +208,15 @@ end
 -- not modify it). A window that couldn't be classified yet keeps the list
 -- uncached, so it is asked about again.
 local managedCache = nil
+local managedCacheUntil = nil
 local lastManaged = {}
 local inGetWindows = false
+-- Live windows that hs.window.filter falsely dropped (e.g. transient
+-- NSRunningApplication failure in getWindows). Kept until the filter reports
+-- them again or WindowServer confirms they are gone.
+local retainedWindows = {}
+local kindRetryTimer = nil
+local isWindowAlive
 
 -- WindowServer reports moves, resizes and restacks only of the windows a
 -- connection asks about, each ask replacing the last: hyprspoon.native.events and
@@ -188,19 +230,52 @@ end
 
 local function forgetManagedWindows()
     managedCache = nil
+    managedCacheUntil = nil
     -- The windows with rings follow the set.
     Border.sync()
     watchWindows()
 end
 
+local function retainWindow(win)
+    local id = win and win:id()
+    if not id then return end
+    retainedWindows[id] = win
+    winByID[id] = winByID[id] or win
+    if not pidByID[id] and win.pid then pidByID[id] = win:pid() end
+    forgetManagedWindows()
+end
+
+local function unretainWindow(id)
+    if id and retainedWindows[id] then
+        retainedWindows[id] = nil
+        forgetManagedWindows()
+    end
+end
+
+local function scheduleKindRetry(untilTime)
+    if not (untilTime and hs and hs.timer and hs.timer.doAfter and hs.timer.secondsSinceEpoch) then return end
+    local delay = math.max(0.05, untilTime - hs.timer.secondsSinceEpoch() + 0.02)
+    if kindRetryTimer then kindRetryTimer:stop() end
+    kindRetryTimer = hs.timer.doAfter(delay, function()
+        kindRetryTimer = nil
+        if not S.running.windowFilter then return end
+        forgetManagedWindows()
+        local Layout = package.loaded["hyprspoon.layout"]
+        if Layout and Layout.scheduleRetile then Layout.scheduleRetile(false) end
+    end)
+end
+
 local function managedWindows()
-    if managedCache then return managedCache end
+    local now = hs and hs.timer and hs.timer.secondsSinceEpoch and hs.timer.secondsSinceEpoch()
+    if managedCache and (not managedCacheUntil or not now or now < managedCacheUntil) then
+        return managedCache
+    end
     -- hs.window.filter:getWindows() can synchronously emit windowDestroyed /
     -- windowNotInCurrentSpace if an app's isRunning() transiently fails.
     -- Re-entering getWindows() from those callbacks mutates wf.windows mid-loop
     -- and crashes Lua's `next`; return the last snapshot instead.
     if inGetWindows then return lastManaged end
-    local out, complete, seen = {}, true, {}
+    local out, complete, seen, retryAt = {}, true, {}, nil
     local raw = {}
     if S.running.windowFilter then
         inGetWindows = true
@@ -216,12 +291,19 @@ local function managedWindows()
         local id = win:id()
         if id then
             seen[id] = true
+            retainedWindows[id] = nil
             if windowKind(win) ~= "ignored" then
                 out[#out + 1] = win
                 winByID[id] = winByID[id] or win
                 if not pidByID[id] and win.pid then pidByID[id] = win:pid() end
             end
-            if not windowKinds[id] and not windowKindRetry[id] then complete = false end
+            if not windowKinds[id] then
+                if windowKindRetry[id] then
+                    if not retryAt or windowKindRetry[id] < retryAt then retryAt = windowKindRetry[id] end
+                else
+                    complete = false
+                end
+            end
         end
     end
     -- The filter never reports some windows an app shows: the window left
@@ -231,14 +313,52 @@ local function managedWindows()
     -- needs them too. Discovery forgets this list when that set changes.
     for _, w in ipairs(S.nativeShown or {}) do
         local win = w.win
-        if win and not seen[w.id] and win:id() == w.id and windowKind(win) ~= "ignored" then
-            seen[w.id] = true
-            out[#out + 1] = win
-            winByID[w.id] = winByID[w.id] or win
-            if not pidByID[w.id] then pidByID[w.id] = w.pid or (win.pid and win:pid()) end
+        if win and not seen[w.id] and win:id() == w.id then
+            if windowKind(win) ~= "ignored" then
+                seen[w.id] = true
+                out[#out + 1] = win
+                winByID[w.id] = winByID[w.id] or win
+                if not pidByID[w.id] then pidByID[w.id] = w.pid or (win.pid and win:pid()) end
+            elseif not windowKinds[w.id] and windowKindRetry[w.id] then
+                if not retryAt or windowKindRetry[w.id] < retryAt then retryAt = windowKindRetry[w.id] end
+            end
         end
     end
-    if complete and S.running.windowFilter then managedCache = out end
+    -- Live windows the window filter falsely dropped after a transient
+    -- NSRunningApplication lookup failure: keep them visible to sync/layout
+    -- until the filter reports them again or WindowServer confirms closure.
+    if next(retainedWindows) ~= nil then
+        local live = nil
+        local frames = M.native and M.native("frames")
+        if frames and frames.liveIDs then live = frames.liveIDs() end
+        for id, win in pairs(retainedWindows) do
+            if not seen[id] then
+                local alive = win:id() == id and (live and live[id] == true or (not live and isWindowAlive(id)))
+                if not alive then
+                    retainedWindows[id] = nil
+                elseif not (S.fullscreen and S.fullscreen[id]) and not (S.offSpace and S.offSpace[id])
+                       and not (win.isMinimized and win:isMinimized())
+                       and (not win.isVisible or win:isVisible()) then
+                    if windowKind(win) ~= "ignored" then
+                        seen[id] = true
+                        out[#out + 1] = win
+                        winByID[id] = winByID[id] or win
+                        if not pidByID[id] and win.pid then pidByID[id] = win:pid() end
+                    elseif not windowKinds[id] and windowKindRetry[id] then
+                        if not retryAt or windowKindRetry[id] < retryAt then retryAt = windowKindRetry[id] end
+                    end
+                end
+            end
+        end
+    end
+    if complete and S.running.windowFilter then
+        managedCache = out
+        managedCacheUntil = retryAt
+    else
+        managedCache = nil
+        managedCacheUntil = nil
+    end
+    if retryAt then scheduleKindRetry(retryAt) end
     if #out > 0 or complete then lastManaged = out end
     return out
 end
@@ -384,6 +504,19 @@ local function focusWindow(win, raise)
     win:focus()
 end
 
+-- Raises `win` on its app's serial queue with hyprspoon.native.frames so a
+-- busy app never blocks the main thread, falling back to win:raise().
+local function raiseWindow(win, id, pid)
+    if not win then return end
+    local wid = id or (win.id and win:id())
+    local wpid = pid or (wid and pidByID[wid]) or (win.pid and win:pid())
+    local frames = native("frames")
+    if frames and frames.raise and wid and wpid and wpid ~= OWN_PID and frames.raise(wpid, wid) then
+        return
+    end
+    if win.raise then win:raise() end
+end
+
 local WARP_MOUSE_EVENT = 0x425350
 local warpTimer = nil
 
@@ -420,7 +553,7 @@ end
 -- True when WindowServer still has window `id`, false otherwise.
 -- Uses no accessibility or LaunchServices calls (which can transiently fail
 -- inside hs.window.filter and emit bogus windowDestroyed events for live apps).
-local function isWindowAlive(id)
+isWindowAlive = function(id)
     if not id then return false end
     local frames = native("frames")
     if frames and frames.liveIDs then
@@ -444,7 +577,7 @@ end
 local function pruneDead(live)
     if not live then return end
     for _, t in ipairs({
-        winByID, pidByID, windowKinds, windowKindRetry, windowRules, focusTimes,
+        winByID, pidByID, windowKinds, windowKindRetry, windowRules, titleRuleApplied, focusTimes, retainedWindows,
         S.windowInfo, S.applied, S.fullscreen, S.offSpace, S.slots, S.floatingFrames,
     }) do
         if t then
@@ -458,10 +591,25 @@ local function pruneDead(live)
     end
 end
 
+local function diagnostics()
+    local retained, retries = {}, {}
+    for id in pairs(retainedWindows) do retained[#retained + 1] = id end
+    for id in pairs(windowKindRetry) do retries[#retries + 1] = id end
+    table.sort(retained)
+    table.sort(retries)
+    return {
+        retained = retained,
+        kindRetry = retries,
+        inGetWindows = inGetWindows,
+    }
+end
+
 local function stop()
     if watchTimer then watchTimer:stop() end
     if warpTimer then warpTimer:stop() warpTimer = nil end
+    if kindRetryTimer then kindRetryTimer:stop() kindRetryTimer = nil end
     managedCache = nil
+    managedCacheUntil = nil
     lastManaged = {}
     inGetWindows = false
     disabled = {}
@@ -470,6 +618,8 @@ local function stop()
     clearTable(windowKinds)
     clearTable(windowKindRetry)
     clearTable(windowRules)
+    clearTable(titleRuleApplied)
+    clearTable(retainedWindows)
     clearTable(focusHistory)
     clearTable(focusTimes)
 end
@@ -494,6 +644,7 @@ M.disableFeature = disableFeature
 M.disabledFeatures = disabledFeatures
 M.setFrame = setFrame
 M.focusWindow = focusWindow
+M.raiseWindow = raiseWindow
 M.focusHistory = focusHistory
 M.focusTimes = focusTimes
 M.winByID = winByID
@@ -507,13 +658,19 @@ M.MANAGED_ROLES = MANAGED_ROLES
 M.windowKinds = windowKinds
 M.windowKind = windowKind
 M.windowRules = windowRules
+M.titleRuleApplied = titleRuleApplied
+M.hasTitleRules = hasTitleRules
+M.reevaluateTitleRules = reevaluateTitleRules
 M.rulesFor = rulesFor
 M.forgetManagedWindows = forgetManagedWindows
+M.retainWindow = retainWindow
+M.unretainWindow = unretainWindow
 M.watchWindows = watchWindows
 M.managedWindows = managedWindows
 M.inGetWindows = isInGetWindows
 M.isWindowAlive = isWindowAlive
 M.pruneDead = pruneDead
+M.diagnostics = diagnostics
 M.windowFor = windowFor
 M.WARP_MOUSE_EVENT = WARP_MOUSE_EVENT
 M.warpToWindow = warpToWindow

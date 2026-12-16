@@ -115,6 +115,10 @@ local function resizePercent(win, xPct, yPct)
         Scroll.resize(leaf, key, xPct, yPct)
         return true
     end
+    local Master = package.loaded["hyprspoon.master"]
+    if Master and Master.resize and Master.resize(key, xPct) then
+        return true
+    end
 
     local r = leaf.rect
     local axes = {

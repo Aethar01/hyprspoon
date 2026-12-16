@@ -36,6 +36,8 @@ static CGRect unmanaged[MAX_UNMANAGED]; // pointer here focuses nothing (PiP)
 static int unmanagedCount = 0;
 static bool haveSnapshot = false;
 static double expires = 0;
+static double lastFallback = 0;
+#define FALLBACK_INTERVAL 0.025
 
 static uint32_t last = 0; // the window last reported under the pointer
 static int64_t warpMarker = 0;
@@ -91,11 +93,15 @@ static CGEventRef onEvent(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
         return event;
     }
     CGPoint p = CGEventGetLocation(event);
-    if (!haveSnapshot || monotonicNow() > expires) {
+    double now = monotonicNow();
+    if (!haveSnapshot || now > expires) {
         haveSnapshot = false;
-        report(p);
-        // Lua usually hands a snapshot over while handling it.
-        if (haveSnapshot) last = windowAt(p);
+        if (now - lastFallback >= FALLBACK_INTERVAL) {
+            lastFallback = now;
+            report(p);
+            // Lua usually hands a snapshot over while handling it.
+            if (haveSnapshot) last = windowAt(p);
+        }
         return event;
     }
     uint32_t id = windowAt(p);
@@ -119,6 +125,7 @@ static void stop(void) {
     luaCallbackClear(&onMove);
     haveSnapshot = false;
     last = 0;
+    lastFallback = 0;
 }
 
 // ---------------------------------------------------------------------------

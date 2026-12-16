@@ -52,6 +52,7 @@ local reachable = { win(11), win(12), win(14) }
 local alive = { 11, 12, 13, 14 }
 local onScreen = { 12, 14 }
 
+local listQueries = 0
 hs = {
     settings = {
         get = function(key) return settings[key] end,
@@ -68,6 +69,7 @@ hs = {
     window = {
         allWindows = function() return reachable end,
         list = function()
+            listQueries = listQueries + 1
             local out = {}
             for _, id in ipairs(onScreen) do out[#out + 1] = { kCGWindowNumber = id } end
             return out
@@ -158,16 +160,16 @@ for _, mode in ipairs({ "old", "absent", "failed" }) do
 end
 native = { liveIDs = liveIDs }
 
--- From 13's Space, again: it comes back too. No all-window query is needed
--- once the only saved ID is on screen.
+-- From 13's Space, again: it comes back too. Native liveIDs avoids
+-- serializing the full hs.window.list(true) table.
 onScreen = { 11, 13 }
-local before = queries
+local beforeList = listQueries
 reachable = { win(11), win(13) }
 frames = {}
 back, missing = Spaces.rescue()
 assert(back == 1 and missing == 0 and frames[13].x == 50 and frames[11] == nil)
 assert(next(settings["hyprspoon.workspaces"].parked) == nil)
-assert(queries == before, "on-screen saved IDs need no all-window query")
+assert(listQueries == beforeList, "native liveIDs avoids hs.window.list(true)")
 
 -- An authoritative empty all-window result really does forget closed IDs,
 -- even when the on-screen list is empty too.

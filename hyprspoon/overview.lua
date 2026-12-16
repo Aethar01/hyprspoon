@@ -1153,6 +1153,141 @@ local function pushUpdate(animate)
     end
 end
 
+local refreshTimer = nil
+local searchState = nil -- { query = "", matches = {}, index = 1 }
+local searchCanvas = nil
+
+local function clearSearchOverlay()
+    if searchCanvas then
+        pcall(function() searchCanvas:delete() end)
+        searchCanvas = nil
+    end
+end
+
+-- Pure search helper: returns matched windows across all displays/workspaces
+-- ranked by prefix app match > substring app match > title match > focus order.
+function M.searchMatches(m, query)
+    local out = {}
+    if not m or type(query) ~= "string" then return out end
+    local q = query:lower():match("^%s*(.-)%s*$")
+    if q == "" then return out end
+    local focusRank = m.focusRank or {}
+    for di, d in ipairs(m.displays or {}) do
+        for wi, ws in ipairs(d.workspaces or {}) do
+            for _, w in ipairs(ws.windows or {}) do
+                local app = (w.appName or ""):lower()
+                local title = (w.title or ""):lower()
+                local score = nil
+                if app:find(q, 1, true) == 1 then
+                    score = 1
+                elseif app:find(q, 1, true) then
+                    score = 2
+                elseif title:find(q, 1, true) == 1 then
+                    score = 3
+                elseif title:find(q, 1, true) then
+                    score = 4
+                end
+                if score then
+                    out[#out + 1] = {
+                        displayIdx = di,
+                        wsIdx = wi,
+                        ws = ws,
+                        win = w,
+                        score = score,
+                        rank = focusRank[w.id] or math.huge,
+                    }
+                end
+            end
+        end
+    end
+    table.sort(out, function(a, b)
+        if a.score ~= b.score then return a.score < b.score end
+        if a.rank ~= b.rank then return a.rank < b.rank end
+        return a.win.id < b.win.id
+    end)
+    return out
+end
+
+local function updateSearchOverlay()
+    if not searchState or not model then
+        clearSearchOverlay()
+        return
+    end
+    local d = model.displays[model.activeDisplay] or model.displays[1]
+    if not d or not (hs and hs.canvas and hs.canvas.new) then return end
+    local w, h = math.min(440, math.max(260, math.floor(d.frame.w * 0.32))), 42
+    local rect = {
+        x = math.floor(d.frame.x + (d.frame.w - w) / 2),
+        y = math.floor(d.frame.y + 36),
+        w = w,
+        h = h,
+    }
+    if not searchCanvas then
+        searchCanvas = hs.canvas.new(rect)
+        if hs.canvas.windowLevels and hs.canvas.windowLevels.screenSaver then
+            searchCanvas:level(hs.canvas.windowLevels.screenSaver)
+        end
+        if searchCanvas.behavior then searchCanvas:behavior({ "canJoinAllSpaces", "stationary" }) end
+    else
+        searchCanvas:frame(rect)
+    end
+    local countText = ""
+    if searchState.query ~= "" then
+        countText = #searchState.matches > 0
+            and string.format("%d / %d", searchState.index, #searchState.matches)
+            or "No matches"
+    end
+    local prompt = "/ " .. searchState.query .. "_"
+    searchCanvas:replaceElements(
+        {
+            type = "rectangle", action = "strokeAndFill",
+            fillColor = { red = 0.09, green = 0.10, blue = 0.13, alpha = 0.92 },
+            strokeColor = { red = 0.45, green = 0.65, blue = 0.95, alpha = 0.9 },
+            strokeWidth = 1.5,
+            roundedRectRadii = { xRadius = 10, yRadius = 10 },
+        },
+        {
+            type = "text",
+            text = prompt,
+            textColor = { white = 0.96, alpha = 1 },
+            textSize = 15,
+            textAlignment = "left",
+            frame = { x = 14, y = 10, w = w - 110, h = 24 },
+        },
+        {
+            type = "text",
+            text = countText,
+            textColor = { white = 0.65, alpha = 1 },
+            textSize = 12,
+            textAlignment = "right",
+            frame = { x = w - 102, y = 12, w = 88, h = 20 },
+        }
+    )
+    searchCanvas:show()
+end
+
+local function selectSearchMatch(idx)
+    if not searchState or not model then return end
+    local count = #searchState.matches
+    if count == 0 then
+        searchState.index = 1
+        updateSearchOverlay()
+        return
+    end
+    searchState.index = ((idx - 1) % count) + 1
+    local match = searchState.matches[searchState.index]
+    model.activeDisplay = match.displayIdx
+    local d = model.displays[match.displayIdx]
+    if d then
+        d.activeWs = match.wsIdx
+        d.scrollY = match.wsIdx
+        d.selectedWin = match.win.id
+        d.hoveredWin, d.hoveredWs = nil, nil
+    end
+    pushUpdate(true)
+    updateSearchOverlay()
+end
+
 local function rebuildInPlace()
     if not model then return end
     model = buildModel(model.cfg, model)
@@ -1160,12 +1295,31 @@ local function rebuildInPlace()
         M.stop()
         return
     end
+    if searchState then
+        searchState.matches = M.searchMatches(model, searchState.query)
+        if searchState.index > #searchState.matches then searchState.index = 1 end
+    end
     if usingNative then
         local mod = nativeOverview()
         if mod then mod.overviewOpen(buildNativeOpenSpec(model, false)) end
     else
         renderNiriCanvas(model)
     end
+    if searchState then updateSearchOverlay() end
+end
+
+-- Debounced live refresh when windows open, close, or retitle while overview is open.
+function M.refresh()
+    if not S.overviewOpen or not model or drag then return end
+    if not (hs and hs.timer and hs.timer.doAfter) then
+        rebuildInPlace()
+        return
+    end
+    if refreshTimer then refreshTimer:stop() end
+    refreshTimer = hs.timer.doAfter(0.1, function()
+        refreshTimer = nil
+        if S.overviewOpen and model and not drag then rebuildInPlace() end
+    end)
 end
 
 -- ---------------------------------------------------------------------------
@@ -1173,6 +1327,9 @@ end
 -- ---------------------------------------------------------------------------
 
 local function teardownImmediate()
+    if refreshTimer then refreshTimer:stop() refreshTimer = nil end
+    searchState = nil
+    clearSearchOverlay()
     if inputTap then inputTap:stop() inputTap = nil end
     for _, canvas in pairs(canvases) do canvas:delete() end
     canvases, gridTargets = {}, {}
@@ -1195,6 +1352,9 @@ end
 -- and focusing underneath.
 local function closeNiri(target)
     if not S.overviewOpen then return end
+    if refreshTimer then refreshTimer:stop() refreshTimer = nil end
+    searchState = nil
+    clearSearchOverlay()
     if inputTap then inputTap:stop() inputTap = nil end
     drag = nil
     scrollState = nil
@@ -1541,12 +1701,66 @@ local function onNiriKey(event)
     local keyName = map[code]
 
     if code == map.escape then
+        if searchState then
+            searchState = nil
+            clearSearchOverlay()
+            return true
+        end
         closeNiri(nil)
         return true
     end
 
     -- Let hotkey chords with cmd/ctrl/alt pass through (e.g. Option+Tab to toggle close).
     if flags.cmd or flags.ctrl or flags.alt then return false end
+
+    -- Search mode: filter windows by app name / title across all workspaces.
+    if searchState then
+        if code == map["return"] or keyName == "padenter" then
+            local match = searchState.matches[searchState.index]
+            if match then
+                closeNiri({
+                    displayIdx = match.displayIdx,
+                    wsIdx = match.wsIdx,
+                    n = match.ws.n,
+                    win = match.win.win,
+                })
+            else
+                searchState = nil
+                clearSearchOverlay()
+            end
+            return true
+        elseif code == map.tab or keyName == "down" then
+            selectSearchMatch(searchState.index + (flags.shift and -1 or 1))
+            return true
+        elseif keyName == "up" then
+            selectSearchMatch(searchState.index - 1)
+            return true
+        elseif code == map.delete then
+            if #searchState.query > 0 then
+                searchState.query = searchState.query:sub(1, -2)
+                searchState.matches = M.searchMatches(model, searchState.query)
+                selectSearchMatch(1)
+            else
+                searchState = nil
+                clearSearchOverlay()
+            end
+            return true
+        else
+            local ch = event.getCharacters and event:getCharacters()
+            if type(ch) == "string" and #ch > 0 and ch:byte(1) >= 32 and ch:byte(1) < 127 then
+                searchState.query = searchState.query .. ch
+                searchState.matches = M.searchMatches(model, searchState.query)
+                selectSearchMatch(1)
+            end
+            return true
+        end
+    end
+
+    if keyName == "/" then
+        searchState = { query = "", matches = {}, index = 1 }
+        updateSearchOverlay()
+        return true
+    end
 
     if keyName == "q" then
         closeNiri(nil)

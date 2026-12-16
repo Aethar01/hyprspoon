@@ -13,6 +13,7 @@ local Anim = require("hyprspoon.anim")
 local Resize = require("hyprspoon.resize")
 local Spaces = require("hyprspoon.spaces")
 local Scroll = require("hyprspoon.scroll")
+local Master = require("hyprspoon.master")
 local Layouts = require("hyprspoon.layouts")
 
 -- ---------------------------------------------------------------------------
@@ -219,6 +220,7 @@ end
 function M.focus(direction)
     local win = Focus.currentWindow()
     if Scroll.focus(win, direction) then return end
+    if Master.focus and Master.focus(win, direction) then return end
     local target = win and neighbourInDirection(win, direction, true)
     if target then
         Focus.focus(target)
@@ -418,6 +420,7 @@ local function setFloat(win, float)
     for _, m in ipairs(Tree.membersOf(id)) do
         local w = m == id and win or Util.windowFor(m)
         S.autoFloat[m] = float
+        if float and Scroll.forget then Scroll.forget(m) end
         if w then Float.rememberFloat(w) end
     end
 
@@ -427,7 +430,7 @@ local function setFloat(win, float)
             local sf = screen:frame()
             win:setTopLeft({ x = sf.x + (sf.w - f.w) / 2, y = sf.y + (sf.h - f.h) / 2 })
         end
-        win:raise()
+        if Util.raiseWindow then Util.raiseWindow(win) else win:raise() end
     else
         Spaces.setPinned(win, false)
     end
@@ -492,6 +495,10 @@ end
 -- Move the focused column first, or with `last` last.
 function M.moveColumnToEnd(last)
     Scroll.moveToEnd(Focus.currentWindow(), last == true)
+end
+
+function M.swapMaster()
+    Master.swapMaster(Focus.currentWindow())
 end
 
 -- Toggle floating for the focused window (overrides the automatic choice).

@@ -225,14 +225,18 @@ static bool claimLift(unsigned serial) {
 
 // The drag with a picture is over (or Lua is closing): the window comes
 // back from where it was parked to `frame` (NULL: the drag's last; always
-// its own frame if dragEnd kept it parked). True if it was parked.
-static bool unlift(const CGRect *frame) {
+// its own frame if dragEnd kept it parked). With `discard`, drops the lift
+// state without moving the window (e.g. its workspace became hidden while
+// the picture glided home). True if it was parked.
+static bool unlift(const CGRect *frame, bool discard) {
     uint32_t wid = 0;
     os_unfair_lock_lock(&liftLock);
     bool taken = liftState == LIFT_TAKEN;
     if (taken) {
         wid = liftWid;
-        framesSet(liftPid, liftWid, frame && !liftKept ? *frame : liftLast, 0, true);
+        if (!discard) {
+            framesSet(liftPid, liftWid, frame && !liftKept ? *frame : liftLast, 0, true);
+        }
     }
     liftKept = false;
     liftState = LIFT_NONE;
@@ -415,7 +419,7 @@ static int l_begin(lua_State *L) {
     luaL_checktype(L, 1, LUA_TTABLE);
     // Anything left of an earlier drag.
     if (tapThreadRunning) runOnTap(^{ end(); });
-    unlift(NULL);
+    unlift(NULL, false);
     endPreview();
     stopTellingLua();
 
@@ -508,7 +512,7 @@ static int l_begin(lua_State *L) {
         ok = true;
     });
     if (!ran || !ok) {
-        unlift(&next.frame);
+        unlift(&next.frame, false);
         stopTellingLua();
         drag.preview = NULL;
     } else if (next.lifter) {
@@ -572,7 +576,7 @@ static int l_end(lua_State *L) {
             return 2;
         }
     }
-    bool lifted = unlift(given ? &drag.last : &drag.frame);
+    bool lifted = unlift(given ? &drag.last : &drag.frame, false);
     framesClearSole(drag.wid);
     if (!given) {
         if (lifted) framesWait(drag.pid);
@@ -586,11 +590,13 @@ static int l_end(lua_State *L) {
     return 1;
 }
 
-// dragUnpark(): a window dragEnd kept parked goes back to its own frame,
-// and this waits for the app to take it. True if it was parked.
+// dragUnpark([discard]): a window dragEnd kept parked goes back to its own
+// frame, and this waits for the app to take it (unless `discard` is true,
+// which drops the lift state without moving the window). True if it was parked.
 static int l_unpark(lua_State *L) {
-    bool parked = unlift(NULL);
-    if (parked) framesWait(liftPid);
+    bool discard = lua_toboolean(L, 1);
+    bool parked = unlift(NULL, discard);
+    if (parked && !discard) framesWait(liftPid);
     lua_pushboolean(L, parked);
     return 1;
 }
@@ -617,7 +623,7 @@ void dragStop(void) {
         tapThreadRunning = false;
     }
     // Not left parked.
-    if (unlift(drag.given ? &drag.last : &drag.frame)) framesWait(liftPid);
+    if (unlift(drag.given ? &drag.last : &drag.frame, false)) framesWait(liftPid);
     stopTellingLua();
     endPreview();
     drag.given = false;

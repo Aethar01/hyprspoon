@@ -203,10 +203,13 @@ end
 S.ffmPrebuild = nil
 
 local function invalidateWindowCache()
+    local hadSnapshot = S.ffmSnapshot ~= nil
     S.ffmSnapshot = nil
     S.ffmLastWindow = nil
-    Ffm.snapshotDropped()
-    if S.ffmPrebuild then S.ffmPrebuild:start() end
+    if hadSnapshot then Ffm.snapshotDropped() end
+    if S.ffmPrebuild and (hadSnapshot or not (S.ffmPrebuild.running and S.ffmPrebuild:running())) then
+        S.ffmPrebuild:start()
+    end
 end
 
 -- `fresh` rebuilds the snapshot even if it hasn't expired, for callers that

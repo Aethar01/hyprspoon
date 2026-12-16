@@ -76,7 +76,7 @@ test("precedence: saved choice, workspaces, layout, bsp", function()
         assert(Layouts.of("ws2") == "scrolling" and Layouts.of("ws4") == "bsp", "the saved choice wins")
         S.layouts.ws101 = "scrolling"
         assert(Layouts.of("ws101") == "scrolling", "a scratchpad's too")
-        S.layouts.ws1 = "master"
+        S.layouts.ws1 = "unknown_layout"
         assert(Layouts.of("ws1") == "scrolling", "a saved name we no longer have is ignored")
     end)
 end)
@@ -96,7 +96,12 @@ test("set keeps a choice, returns the layout it had, scratchpads too, refuses un
         assert(Layouts.set("ws1", "bsp") == "scrolling" and Layouts.of("ws1") == "bsp")
         assert(S.layouts.ws1 == "bsp")
         assert(Layouts.set("ws2", "scroll") == "bsp" and S.layouts.ws2 == "scrolling", "aliases")
-        assert(Layouts.set("ws2", "master") == nil and S.layouts.ws2 == "scrolling")
+        assert(Layouts.set("ws2", "unknown_layout") == nil and S.layouts.ws2 == "scrolling")
+        assert(Layouts.set("ws2", "master") == "scrolling" and S.layouts.ws2 == "master")
+        assert(Layouts.set("ws2", "monocle") == "master" and S.layouts.ws2 == "monocle")
+        assert(Layouts.set("ws2", "stack") == "monocle" and S.layouts.ws2 == "master", "master alias")
+        assert(Layouts.set("ws2", "full") == "master" and S.layouts.ws2 == "monocle", "monocle alias")
+        S.layouts.ws2 = "scrolling"
         assert(Layouts.set("ws101", "scrolling") == "bsp" and S.layouts.ws101 == "scrolling")
         assert(Layouts.set(nil, "bsp") == nil)
     end)
@@ -106,12 +111,11 @@ test("next goes through the names in order and round", function()
     with({}, function()
         assert(Layouts.next("ws1") == "scrolling")
         S.layouts.ws1 = "scrolling"
-        assert(Layouts.next("ws1") == "bsp")
-        table.insert(Layouts.names, "master")
-        assert(Layouts.next("ws1") == "master" and Layouts.known("master") == "master")
+        assert(Layouts.next("ws1") == "master")
         S.layouts.ws1 = "master"
+        assert(Layouts.next("ws1") == "monocle")
+        S.layouts.ws1 = "monocle"
         assert(Layouts.next("ws1") == "bsp")
-        table.remove(Layouts.names)
     end)
 end)
 

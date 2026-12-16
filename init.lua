@@ -99,6 +99,7 @@ local Hooks = require("hyprspoon.hooks")
 local Group = require("hyprspoon.group")
 local Groupbar = require("hyprspoon.groupbar")
 local Scroll = require("hyprspoon.scroll")
+local Tracker = require("hyprspoon.tracker")
 
 -- The public API. Actions are plain functions (no `self`), so they can be
 -- handed straight to hs.hotkey.bind; start and stop are Spoon methods.
@@ -128,6 +129,7 @@ local M = {
     mirror = Actions.mirror,
     preselect = Actions.preselect,
     rotate = Actions.rotate,
+    swapMaster = Actions.swapMaster,
     gotoWorkspace = Spaces.gotoWorkspace,
     gotoWorkspaceRelative = Spaces.gotoWorkspaceRelative,
     gotoPreviousWorkspace = Spaces.gotoPreviousWorkspace,
@@ -407,12 +409,16 @@ end
 
 local shutdownHooked = false
 local destroyTimers = {}
+local pendingDestroy = {} -- window id -> active destroy-verification timer
 
 -- Stops everything start() started (also run on reload and quit).
 function M.stop()
     Discover.stop()
+    if Tracker.stop then Tracker.stop() end
     for t in pairs(destroyTimers) do t:stop() end
     destroyTimers = {}
+    for _, t in pairs(pendingDestroy) do t:stop() end
+    pendingDestroy = {}
     if S.running.mouseTap then S.running.mouseTap:stop() end
     Mouse.stop()
     if Drop.stop then Drop.stop() end
@@ -463,6 +469,54 @@ end
 -- call from their Space. Only saved IDs from this boot are used; a frame
 -- off every connected display is centred on the primary one. If stopped,
 -- hyprspoon stays stopped.
+-- spoon.hyprspoon:doctor([fix]) -> report table.
+-- Inspects runtime invariants (windows parked on active workspaces, apps
+-- rescued from hs.window.filter, stuck state flags, pending AX retries, and
+-- disabled native features). With `fix = true`, reconciles and re-tiles.
+function M.doctor(fix)
+    if fix == M then fix = false end -- allow both doctor(true) and :doctor(true)
+    if fix then
+        if S.dragState and hs.mouse and hs.mouse.getButtons
+           and not hs.mouse.getButtons()[S.dragState.button] then
+            Mouse.stop()
+        end
+        if Tracker.reconcile then Tracker.reconcile() end
+        Util.forgetManagedWindows()
+        if Spaces.reconcile then Spaces.reconcile() end
+        if Layout.scheduleRetile then Layout.scheduleRetile(true) end
+    end
+    local ws = Spaces.diagnostics and Spaces.diagnostics() or { strandedParked = {}, parkedCount = 0, workspaceCount = 0 }
+    local util = Util.diagnostics and Util.diagnostics() or { retained = {}, kindRetry = {}, inGetWindows = false }
+    local adopted = Tracker.status and Tracker.status() or {}
+    local stuck = {
+        applyingLayout = S.applyingLayout == true,
+        dragState = S.dragState ~= nil,
+        layoutHeld = Layout.isHeld and Layout.isHeld() or false,
+        overviewOpen = S.overviewOpen == true,
+        inGetWindows = util.inGetWindows == true,
+    }
+    local anyStuck = stuck.applyingLayout or stuck.dragState or stuck.layoutHeld or stuck.inGetWindows
+    local report = {
+        running = S.running.windowFilter ~= nil,
+        healthy = #ws.strandedParked == 0 and #util.kindRetry == 0 and not anyStuck,
+        strandedParked = ws.strandedParked,
+        parkedCount = ws.parkedCount,
+        workspaceCount = ws.workspaceCount,
+        retainedWindows = util.retained,
+        adoptedApps = adopted,
+        kindRetry = util.kindRetry,
+        stuck = stuck,
+        disabled = Util.disabledFeatures and Util.disabledFeatures() or {},
+    }
+    print(string.format(
+        "hyprspoon doctor: %s (running=%s, workspaces=%d, parked=%d, stranded=%d, retained=%d, adoptedApps=%d, kindRetry=%d, disabled=%d)",
+        report.healthy and "OK" or "ISSUES",
+        tostring(report.running), report.workspaceCount, report.parkedCount,
+        #report.strandedParked, #report.retainedWindows, #report.adoptedApps,
+        #report.kindRetry, #report.disabled))
+    return report
+end
+
 function M.rescue()
     local running = S.running.windowFilter ~= nil
     S.tilingEnabled = false
@@ -563,7 +617,7 @@ function M:start(opts)
     S.running.pipFilter = pipFilter
 
     -- Track the last focused leaf so a newly-created window splits next to it.
-    filter:subscribe(hs.window.filter.windowFocused, function(win)
+    local function onWindowFocused(win)
         if win and Util.windowKind(win) == "ignored" then return end
         if win then
             local id = win:id()
@@ -606,13 +660,32 @@ function M:start(opts)
             Focus.noteFocus(win)
         end
         Focus.invalidateWindowCache()
-    end)
+    end
+    filter:subscribe(hs.window.filter.windowFocused, onWindowFocused)
 
     filter:subscribe(hs.window.filter.windowUnfocused, function(win)
         Border.unfocused(win)
     end)
-    if hs.window.filter.windowTitleChanged and S.cfg.group and S.cfg.group.bar then
-        filter:subscribe(hs.window.filter.windowTitleChanged, Groupbar.titleChanged)
+    local function onTitleChanged(win, appName)
+        if S.cfg.group and S.cfg.group.bar then Groupbar.titleChanged(win, appName) end
+        if S.overviewOpen and Overview.refresh then Overview.refresh() end
+        if win and Util.hasTitleRules and Util.hasTitleRules() then
+            local rule = Util.reevaluateTitleRules and Util.reevaluateTitleRules(win)
+            if rule then
+                local changed = false
+                if Float.applyRule and Float.applyRule(win, rule) then changed = true end
+                if Spaces.applyRule and Spaces.applyRule(win, rule) then changed = true end
+                if rule.noborder ~= nil or rule.opacity ~= nil then Border.sync() end
+                if changed then
+                    Focus.invalidateWindowCache()
+                    Layout.scheduleRetile(false)
+                end
+            end
+        end
+    end
+    if hs.window.filter.windowTitleChanged
+       and ((S.cfg.group and S.cfg.group.bar) or (Util.hasTitleRules and Util.hasTitleRules())) then
+        filter:subscribe(hs.window.filter.windowTitleChanged, onTitleChanged)
     end
 
     -- A window moved or resized (each step of our own animations too).
@@ -628,10 +701,11 @@ function M:start(opts)
         -- another display) can change which screen a window is on.
         local settled = now > S.settleUntil
         if id and settled then
+            Discover.cancelLayoutCheck(id)
             S.windowInfo[id] = nil
             S.applied[id] = nil
         end
-        Focus.invalidateWindowCache()
+        if settled or S.ffmSnapshot then Focus.invalidateWindowCache() end
         if settled then Float.raiseFloating() end
         Resize.onWindowMoved(win)
     end
@@ -674,6 +748,11 @@ function M:start(opts)
 
     -- Forget per-window state once a window is gone.
     local function forgetWindow(id)
+        if pendingDestroy[id] then
+            pendingDestroy[id]:stop()
+            pendingDestroy[id] = nil
+        end
+        if Util.unretainWindow then Util.unretainWindow(id) end
         Discover.cancelLayoutCheck(id)
         S.fullscreen[id], S.offSpace[id], S.slots[id] = nil, nil, nil
         S.pseudoAway[id] = nil
@@ -693,6 +772,7 @@ function M:start(opts)
         if Actions.forget then Actions.forget(id) end
         Util.windowKinds[id] = nil
         Util.windowRules[id] = nil
+        if Util.titleRuleApplied then Util.titleRuleApplied[id] = nil end
         S.floatingFrames[id] = nil
         Util.winByID[id] = nil
         Util.pidByID[id] = nil
@@ -711,55 +791,111 @@ function M:start(opts)
         if timer then destroyTimers[timer] = true end
     end
 
-    -- Bounded retries for windows that report windowDestroyed while still live
-    -- in WindowServer (e.g. Electron/browsers taking >250ms to tear down).
-    local DESTROY_RETRY_DELAYS = { 0.25, 0.75, 2.0 }
-    local function scheduleDestroyCheck(id, step)
+    local function completeDestroy(id, win)
+        local set = id and Tree.setOf(id)
+        local handedOn = set and set.windowID == id and #set.members > 1 and not S.fullscreen[id]
+        if id then forgetWindow(id) end
+        Util.forgetManagedWindows()
+        S.lastGoneTime = hs.timer.secondsSinceEpoch()
+        if id and not handedOn then Border.forget(id) end
+        Groupbar.update()
+        if win then Discover.markDirty(win, true) end
+        Focus.invalidateWindowCache()
+        local inFilter = Util.inGetWindows and Util.inGetWindows()
+        Layout.scheduleRetile(false, not inFilter)
+        if not inFilter and win then Layout.windowGone(win) end
+        Layout.scheduleRecheck()
+        if S.overviewOpen and Overview.refresh then Overview.refresh() end
+    end
+
+    -- Distinguishes a live window falsely dropped by hs.window.filter from a
+    -- genuinely closing window whose CGWindow is still unmapping or pooled in
+    -- kCGWindowListOptionAll.
+    local function isWindowTrulyAlive(id, win, inFilter)
+        if not (id and Util.isWindowAlive and Util.isWindowAlive(id)) then
+            return false
+        end
+        -- Synchronous windowDestroyed inside wf:getWindows() is never a real
+        -- AX element destruction; avoid AX IPC and defer until after getWindows.
+        if inFilter then return true end
+        if win and win.subrole then
+            local ok, alive = pcall(function()
+                local sr = win:subrole()
+                if not sr or sr == "" then return false end
+                if win.isVisible and not win:isVisible() then
+                    local app = win.application and win:application()
+                    if not (app and app.isHidden and app:isHidden()) then
+                        return false
+                    end
+                end
+                return true
+            end)
+            return ok and alive == true
+        end
+        return true
+    end
+
+    -- Fast bounded retries for windows that still report both WindowServer and
+    -- AX liveness on windowDestroyed (bogus filter drops or rare teardown races).
+    local DESTROY_RETRY_DELAYS = { 0.05, 0.15, 0.4, 1.0 }
+    local function scheduleDestroyCheck(id, win, step)
+        if pendingDestroy[id] then return end
         local delay = DESTROY_RETRY_DELAYS[step]
         if not delay then return end
         local timer
         timer = hs.timer.doAfter(delay, function()
-            destroyTimers[timer] = nil
-            if not Util.isWindowAlive(id) then
-                forgetWindow(id)
-                Layout.scheduleRetile(false)
-            elseif step < #DESTROY_RETRY_DELAYS then
-                scheduleDestroyCheck(id, step + 1)
+            if pendingDestroy[id] == timer then pendingDestroy[id] = nil end
+            if not isWindowTrulyAlive(id, win, false) then
+                completeDestroy(id, win)
+            else
+                if step == 1 and win and Tracker.adopt then Tracker.adopt(win) end
+                if step < #DESTROY_RETRY_DELAYS then
+                    scheduleDestroyCheck(id, win, step + 1)
+                end
             end
         end)
-        if timer then destroyTimers[timer] = true end
+        if timer then pendingDestroy[id] = timer end
     end
 
-    filter:subscribe(hs.window.filter.windowDestroyed, function(win)
-        local id = win and win:id()
-        if not id then return end
-        if Util.isWindowAlive and Util.isWindowAlive(id) then
-            -- hs.window.filter can falsely destroy a running app when
-            -- NSRunningApplication transiently fails for its pid (or
-            -- WindowServer hasn't torn down a closing window yet). Confirm
-            -- against WindowServer before dropping workspace/parking state,
-            -- and clear any spurious offSpace from Window:destroyed().
-            Util.dlog("windowDestroyed id=%s still live in WindowServer; deferring", tostring(id))
-            S.offSpace[id] = nil
-            scheduleDestroyCheck(id, 1)
-            return
-        end
-        forgetWindow(id)
-    end)
-
-    -- Retile when the set of manageable windows changes.
-    filter:subscribe({
-        hs.window.filter.windowAllowed,
-        hs.window.filter.windowCreated,
-        hs.window.filter.windowVisible,
-        hs.window.filter.windowUnminimized,
-        hs.window.filter.windowUnfullscreened,
-        hs.window.filter.windowInCurrentSpace,
-    }, function(win, appName, event)
+    local function onWindowDestroyed(win, appName, event)
         local id = win and win:id()
         Util.dlog("event %s %s id=%s", tostring(event), tostring(appName), tostring(id))
+        local inFilter = Util.inGetWindows and Util.inGetWindows()
+        if id and isWindowTrulyAlive(id, win, inFilter) then
+            -- hs.window.filter can falsely destroy a running app when
+            -- NSRunningApplication transiently fails for its pid. Confirm
+            -- liveness before dropping workspace/parking state, clear any
+            -- spurious offSpace from Window:destroyed(), and keep it retained
+            -- (adopting into Tracker immediately if inFilter, or after 50ms).
+            Util.dlog("windowDestroyed id=%s still live in WindowServer/AX; deferring", tostring(id))
+            S.offSpace[id] = nil
+            if inFilter and Tracker.adopt then Tracker.adopt(win)
+            elseif Util.retainWindow then Util.retainWindow(win) end
+            Discover.markDirty(win)
+            scheduleDestroyCheck(id, win, 1)
+            return
+        end
+        completeDestroy(id, win)
+    end
+    filter:subscribe(hs.window.filter.windowDestroyed, onWindowDestroyed)
+
+    -- Retile when the set of manageable windows changes.
+    local function onWindowArrived(win, appName, event, fromTracker)
+        local id = win and win:id()
+        Util.dlog("event %s %s id=%s", tostring(event), tostring(appName), tostring(id))
+        if id then
+            if pendingDestroy[id] then
+                pendingDestroy[id]:stop()
+                pendingDestroy[id] = nil
+            end
+            if not fromTracker then
+                if Tracker.seenInFilter then Tracker.seenInFilter(win) end
+                if Util.unretainWindow then Util.unretainWindow(id) end
+            end
+        end
         Util.forgetManagedWindows()
         if id then
+            Discover.cancelLayoutCheck(id)
             S.windowInfo[id] = nil
             if event == hs.window.filter.windowInCurrentSpace then S.offSpace[id] = nil end
             if event == hs.window.filter.windowUnfullscreened then S.fullscreen[id] = nil end
@@ -785,34 +921,52 @@ function M:start(opts)
         -- the filter's list has dropped the old Space's, and a pass then
         -- would lay the old windows out in the new Space's tree.
         local created = event == hs.window.filter.windowCreated
+            or (id ~= nil
+                and (event == hs.window.filter.windowAllowed or event == hs.window.filter.windowVisible)
+                and Layout.wasRecentlyCreated and Layout.wasRecentlyCreated(id))
         local inFilter = Util.inGetWindows and Util.inGetWindows()
-        Layout.scheduleRetile(false, not inFilter and win and created and not Layout.mayBeTab(win))
+        if created and id and not S.applied[id] and Layout.markNewWindow then
+            Layout.markNewWindow(id)
+        end
+        local immediateNew = not inFilter and win and created and not Layout.mayBeTab(win)
+        Layout.scheduleRetile(false, immediateNew)
+        if immediateNew and Layout.windowArrivedNow then Layout.windowArrivedNow(win) end
         Layout.scheduleRecheck()
-    end)
+        if S.overviewOpen and Overview.refresh then Overview.refresh() end
+    end
+    filter:subscribe({
+        hs.window.filter.windowAllowed,
+        hs.window.filter.windowCreated,
+        hs.window.filter.windowVisible,
+        hs.window.filter.windowUnminimized,
+        hs.window.filter.windowUnfullscreened,
+        hs.window.filter.windowInCurrentSpace,
+    }, onWindowArrived)
 
     -- Windows going away: the remaining tiles can grow straight away.
-    filter:subscribe({
-        hs.window.filter.windowRejected,
-        hs.window.filter.windowDestroyed,
-        hs.window.filter.windowHidden,
-        hs.window.filter.windowMinimized,
-        hs.window.filter.windowFullscreened,
-        hs.window.filter.windowNotInCurrentSpace,
-    }, function(win, appName, event)
+    local function onWindowLeft(win, appName, event)
         local id = win and win:id()
         Util.dlog("event %s %s id=%s", tostring(event), tostring(appName), tostring(id))
+        local inFilter = Util.inGetWindows and Util.inGetWindows()
+        if id and event ~= hs.window.filter.windowNotInCurrentSpace and Util.unretainWindow then
+            Util.unretainWindow(id)
+        end
         Util.forgetManagedWindows()
         S.lastGoneTime = hs.timer.secondsSinceEpoch()
         if id then
+            Discover.cancelLayoutCheck(id)
             S.windowInfo[id] = nil
             if event == hs.window.filter.windowFullscreened then S.fullscreen[id] = true end
             if event == hs.window.filter.windowNotInCurrentSpace then
-                S.offSpace[id] = true
-                -- Going into full screen (already saying so) or coming out
-                -- of it: the other windows follow over the next second.
+                -- Synchronous windowNotInCurrentSpace inside getWindows() comes
+                -- from a spurious App:destroyed() on transient PID failure;
+                -- don't mark a live non-fullscreen window as off-Space.
                 if S.fullscreen[id] or win:isFullScreen() then
+                    S.offSpace[id] = true
                     S.fullscreen[id] = true
                     Layout.holdForSpaceMove()
+                elseif not inFilter then
+                    S.offSpace[id] = true
                 end
             end
             if S.fullscreen[id] then Layout.setAside(id) end
@@ -821,6 +975,7 @@ function M:start(opts)
             if event == hs.window.filter.windowMinimized
                or event == hs.window.filter.windowFullscreened then
                 Spaces.forget(id)
+                if Scroll.forget then Scroll.forget(id) end
             end
             -- Not a tab swap: the new tab's focus moves the ring without a fade.
             -- Nor the shown window of a set closing: the next one takes its
@@ -832,7 +987,6 @@ function M:start(opts)
         Groupbar.update()
         Discover.markDirty(win)
         Focus.invalidateWindowCache()
-        local inFilter = Util.inGetWindows and Util.inGetWindows()
         if event == hs.window.filter.windowNotInCurrentSpace then
             -- Also how a tab swap looks, with the new tab arriving a moment
             -- later: wait for it instead of treating this as a close.
@@ -844,10 +998,30 @@ function M:start(opts)
             end
         else
             Layout.scheduleRetile(false, not inFilter)
-            if not inFilter and event == hs.window.filter.windowDestroyed then Layout.windowGone(win) end
         end
         Layout.scheduleRecheck()
-    end)
+        if S.overviewOpen and Overview.refresh then Overview.refresh() end
+    end
+    filter:subscribe({
+        hs.window.filter.windowRejected,
+        hs.window.filter.windowHidden,
+        hs.window.filter.windowMinimized,
+        hs.window.filter.windowFullscreened,
+        hs.window.filter.windowNotInCurrentSpace,
+    }, onWindowLeft)
+
+    if Tracker.start then
+        Tracker.start({
+            focused = onWindowFocused,
+            created = function(w, app) onWindowArrived(w, app, hs.window.filter.windowCreated, true) end,
+            visible = function(w, app) onWindowArrived(w, app, hs.window.filter.windowVisible, true) end,
+            unminimized = function(w, app) onWindowArrived(w, app, hs.window.filter.windowUnminimized, true) end,
+            destroyed = function(w, app) onWindowDestroyed(w, app, hs.window.filter.windowDestroyed) end,
+            hidden = function(w, app) onWindowLeft(w, app, hs.window.filter.windowHidden) end,
+            minimized = function(w, app) onWindowLeft(w, app, hs.window.filter.windowMinimized) end,
+            titleChanged = onTitleChanged,
+        })
+    end
 
     -- Any other change to the allowed set (the handlers above clear the list
     -- themselves, since this pseudo-event arrives after them).

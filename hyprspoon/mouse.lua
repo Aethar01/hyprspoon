@@ -158,6 +158,17 @@ function onMouseEvent(event)
 
     local flags = event:getFlags()
 
+    -- If a previous drag's mouse-up was lost (e.g. Mission Control or tap
+    -- interruption), a fresh press while the drag button isn't held recovers
+    -- cleanly instead of leaving the dragged window parked forever.
+    if S.dragState
+       and (eventType == mouseTypes.leftMouseDown or eventType == mouseTypes.rightMouseDown)
+       and hs.mouse and hs.mouse.getButtons and not hs.mouse.getButtons()[S.dragState.button] then
+        M.stop()
+        local Layout = package.loaded["hyprspoon.layout"]
+        if Layout and Layout.scheduleRetile then Layout.scheduleRetile(false) end
+    end
+
     if not S.dragState then
         if eventType == mouseTypes.leftMouseDown and modsMatch(flags, S.cfg.mouse.move) then
             return beginMouseDrag("move", event:location(), "left")
@@ -228,8 +239,16 @@ function onMouseEvent(event)
             S.settleUntil = hs.timer.secondsSinceEpoch() + 1
             Slide.home(home, function()
                 local frames = Util.native("frames")
-                if frames and frames.dragUnpark then frames.dragUnpark() end
                 local wid = win and win:id()
+                if wid and Spaces.isHidden and Spaces.isHidden(wid) then
+                    -- Workspace left while the picture glided home: drop the
+                    -- drag lift state without pulling the window back on screen.
+                    if frames and frames.dragUnpark then frames.dragUnpark(true) end
+                    if Drop.cancelDrag then Drop.cancelDrag() end
+                    Slide.land()
+                    return
+                end
+                if frames and frames.dragUnpark then frames.dragUnpark() end
                 if wid then S.windowInfo[wid], S.applied[wid] = nil, nil end
                 -- At once: WindowServer may still have it parked, and a
                 -- captureRetile would glide it in from there over the

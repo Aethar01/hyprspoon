@@ -42,8 +42,11 @@
 #include <unistd.h>
 
 #include "frames.h"
+#include "skylight.h"
 
 extern AXError _AXUIElementGetWindow(AXUIElementRef, CGWindowID *);
+static int (*slMainConnection)(void) = NULL;
+static CGError (*slGetWindowBounds)(int, uint32_t, CGRect *) = NULL;
 
 static double now(void) {
     return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
@@ -164,7 +167,7 @@ typedef struct {
     double stepTotal, stepWorst;
 } App;
 
-#define MAX_APPS 64
+#define MAX_APPS 256
 static App *apps[MAX_APPS]; // guarded by appsLock (always acquired before requestsLock)
 static int appCount = 0;
 static os_unfair_lock appsLock = OS_UNFAIR_LOCK_INIT;
@@ -301,16 +304,18 @@ static bool readFrame(AXUIElementRef win, CGRect *out) {
     return ok;
 }
 
-static void setPosition(AXUIElementRef win, CGPoint p) {
+static AXError setPosition(AXUIElementRef win, CGPoint p) {
     AXValueRef v = AXValueCreate(kAXValueTypeCGPoint, &p);
-    AXUIElementSetAttributeValue(win, kAXPositionAttribute, v);
+    AXError err = AXUIElementSetAttributeValue(win, kAXPositionAttribute, v);
     CFRelease(v);
+    return err;
 }
 
-static void setSize(AXUIElementRef win, CGSize s) {
+static AXError setSize(AXUIElementRef win, CGSize s) {
     AXValueRef v = AXValueCreate(kAXValueTypeCGSize, &s);
-    AXUIElementSetAttributeValue(win, kAXSizeAttribute, v);
+    AXError err = AXUIElementSetAttributeValue(win, kAXSizeAttribute, v);
     CFRelease(v);
+    return err;
 }
 
 static bool near(CGFloat a, CGFloat b) {
@@ -319,18 +324,28 @@ static bool near(CGFloat a, CGFloat b) {
 
 // Size, position, size (the second size for a window the first couldn't
 // fully take where it was); only the one call when only one changed.
-static void applyFrame(AXUIElementRef win, CGRect f, CGRect from) {
+// Returns false if the cached AXUIElementRef was invalid.
+static bool applyFrame(AXUIElementRef win, CGRect f, CGRect from) {
     bool moved = !near(f.origin.x, from.origin.x) || !near(f.origin.y, from.origin.y);
     bool resized = !near(f.size.width, from.size.width) || !near(f.size.height, from.size.height);
+    AXError err = kAXErrorSuccess;
     if (moved && resized) {
-        setSize(win, f.size);
-        setPosition(win, f.origin);
-        setSize(win, f.size);
+        err = setSize(win, f.size);
+        if (err != kAXErrorInvalidUIElement) err = setPosition(win, f.origin);
+        if (err != kAXErrorInvalidUIElement) err = setSize(win, f.size);
     } else if (moved) {
-        setPosition(win, f.origin);
+        err = setPosition(win, f.origin);
     } else if (resized) {
-        setSize(win, f.size);
+        err = setSize(win, f.size);
     }
+    return err != kAXErrorInvalidUIElement;
+}
+
+static bool applyFrameForce(AXUIElementRef win, CGRect f) {
+    AXError err = setSize(win, f.size);
+    if (err != kAXErrorInvalidUIElement) err = setPosition(win, f.origin);
+    if (err != kAXErrorInvalidUIElement) err = setSize(win, f.size);
+    return err != kAXErrorInvalidUIElement;
 }
 
 // A window easing towards its target, in its app's loop.
@@ -463,15 +478,34 @@ static void appLoop(void *context) {
                 checkedEnhanced = true;
             }
             CGRect from = t->given;
+            bool haveFrom = true;
             if (t->haveFrom) {
                 // Starts from a frame of its own: put it there first.
                 from = t->from;
-                setSize(win, from.size);
-                setPosition(win, from.origin);
-                setSize(win, from.size);
+                if (!applyFrameForce(win, from)) {
+                    forgetWindow(app, t->wid);
+                    win = windowElement(app, t->wid);
+                    if (!win) {
+                        releaseRequest(t->wid, t->generation);
+                        continue;
+                    }
+                    applyFrameForce(win, from);
+                }
             } else if (!t->known && !readFrame(win, &from)) {
+                // Cached AXUIElementRef may be stale: refresh once before
+                // giving up, and still apply the target frame rather than
+                // silently dropping a park/unpark/tile request.
                 forgetWindow(app, t->wid);
-                releaseRequest(t->wid, t->generation);
+                win = windowElement(app, t->wid);
+                if (!win) {
+                    releaseRequest(t->wid, t->generation);
+                    continue;
+                }
+                haveFrom = readFrame(win, &from);
+            }
+            if (!haveFrom) {
+                applyFrameForce(win, t->target);
+                noteGiven(t->wid, t->generation, t->target);
                 continue;
             }
             bool moves = !near(from.origin.x, t->target.origin.x) || !near(from.origin.y, t->target.origin.y);
@@ -483,7 +517,11 @@ static void appLoop(void *context) {
                 anims[animCount++] = (Animation){ t->wid, win, from, t->target, now(), t->duration,
                     t->generation, moves, resizes };
             } else {
-                applyFrame(win, t->target, from);
+                if (!applyFrame(win, t->target, from)) {
+                    forgetWindow(app, t->wid);
+                    win = windowElement(app, t->wid);
+                    if (win) applyFrameForce(win, t->target);
+                }
                 noteGiven(t->wid, t->generation, t->target);
             }
         }
@@ -662,6 +700,52 @@ static int l_liveIDs(lua_State *L) {
     return 1;
 }
 
+// raise(pid, wid): raises `wid` on its app's serial queue without blocking
+// the main thread. Returns true if queued.
+static int l_raise(lua_State *L) {
+    pid_t pid = (pid_t)luaL_checkinteger(L, 1);
+    uint32_t wid = (uint32_t)luaL_checkinteger(L, 2);
+    if (pid <= 0 || pid == getpid() || !wid || atomic_load(&stopping)) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    framesRaise(pid, wid);
+    lua_pushboolean(L, true);
+    return 1;
+}
+
+// bounds({wid, ...}): {[wid] = {x =, y =, w =, h =}} from WindowServer
+// without asking any app over AX. Returns nil if SkyLight symbols are absent.
+static int l_bounds(lua_State *L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    if (!slMainConnection || !slGetWindowBounds) {
+        lua_pushnil(L);
+        return 1;
+    }
+    int connection = slMainConnection();
+    lua_Integer n = luaL_len(L, 1);
+    lua_createtable(L, 0, (int)(n > 0 ? n : 0));
+    for (lua_Integer i = 1; i <= n; i++) {
+        lua_rawgeti(L, 1, i);
+        uint32_t wid = (uint32_t)lua_tointeger(L, -1);
+        lua_pop(L, 1);
+        if (!wid) continue;
+        CGRect b;
+        if (slGetWindowBounds(connection, wid, &b) != kCGErrorSuccess) continue;
+        lua_createtable(L, 0, 4);
+        lua_pushnumber(L, b.origin.x);
+        lua_setfield(L, -2, "x");
+        lua_pushnumber(L, b.origin.y);
+        lua_setfield(L, -2, "y");
+        lua_pushnumber(L, b.size.width);
+        lua_setfield(L, -2, "w");
+        lua_pushnumber(L, b.size.height);
+        lua_setfield(L, -2, "h");
+        lua_rawseti(L, -2, (lua_Integer)wid);
+    }
+    return 1;
+}
+
 // set(pid, wid, x, y, w, h, duration[, fx, fy, fw, fh]): with the last
 // four, the window is put at that frame first and eases from there.
 static int l_set(lua_State *L) {
@@ -765,8 +849,14 @@ int luaopen_hyprspoon_native_frames(lua_State *L) {
         reapQueue = dispatch_queue_create("hyprspoon.frames.reap", attr);
     }
 
+    slOpen();
+    slMainConnection = dlsym(RTLD_DEFAULT, "SLSMainConnectionID");
+    slGetWindowBounds = dlsym(RTLD_DEFAULT, "SLSGetWindowBounds");
+
     static const luaL_Reg funcs[] = {
         { "liveIDs", l_liveIDs },
+        { "bounds", l_bounds },
+        { "raise", l_raise },
         { "set", l_set },
         { "stats", l_stats },
         { NULL, NULL },

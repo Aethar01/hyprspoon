@@ -82,8 +82,10 @@ local fullWin = {
 }
 
 local visible = { fullWin }
+local listQueries = 0
 hs.window = {}
 hs.window.list = function()
+    listQueries = listQueries + 1
     local out = {}
     for _, w in ipairs(visible) do out[#out + 1] = { kCGWindowNumber = w:id() } end
     return out
@@ -210,11 +212,11 @@ Spaces.start()
 Spaces.stop()
 assert(written.of["22"] == nil and written.parked["22"] == nil, "an empty on-screen list still prunes dead IDs")
 
--- All tracked windows on screen need no further liveness query.
+-- Native frames.liveIDs() bypasses the slower hs.window.list(true) query.
 visible = wins
-local before = queries
+local beforeList = listQueries
 Spaces.start()
 Spaces.stop()
-assert(queries == before, "no all-window query when every tracked ID is on screen")
+assert(listQueries == beforeList, "native liveIDs avoids hs.window.list(true)")
 
 print("Reload tests passed")

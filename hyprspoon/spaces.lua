@@ -273,6 +273,8 @@ local function forgetWorkspace(n)
     if S.layouts then S.layouts[key] = nil end
     local Scroll = package.loaded["hyprspoon.scroll"]
     if Scroll and Scroll.forgetWorkspace then Scroll.forgetWorkspace(key) end
+    local Master = package.loaded["hyprspoon.master"]
+    if Master and Master.forgetWorkspace then Master.forgetWorkspace(key) end
 end
 
 local function refresh()
@@ -408,11 +410,15 @@ local function parkPoint(uuid, size)
     local best, bestOverlap = nil, nil
     for _, p in ipairs(corners) do
         local overlap = 0
+        -- macOS pulls a parked window upward enough to keep its title bar on
+        -- screen (~60px); include that band when measuring overlap onto adjacent displays.
+        local py = p.y - 60
+        local ph = size.h + 60
         for other, screen in pairs(connected) do
             local o = screen:fullFrame()
             if other ~= uuid then
                 local w = math.min(p.x + size.w, o.x + o.w) - math.max(p.x, o.x)
-                local h = math.min(p.y + size.h, o.y + o.h) - math.max(p.y, o.y)
+                local h = math.min(py + ph, o.y + o.h) - math.max(py, o.y)
                 if w > 0 and h > 0 then overlap = overlap + w * h end
             end
         end
@@ -421,11 +427,19 @@ local function parkPoint(uuid, size)
     return best
 end
 
--- Whether a frame is already in the corner (macOS moves it up from the
--- requested point, but never sideways).
+-- Whether a frame is already in the corner (macOS clamps upward for the title
+-- bar and Dock, and inward if the Dock sits on the parked side).
 local function inCorner(frame, point, uuid)
-    local f = connected[uuid]:fullFrame()
-    return math.abs(frame.x - point.x) <= 1 and frame.y > f.y + f.h - 100
+    local screen = connected[uuid]
+    local f = screen:fullFrame()
+    local sf = screen.frame and screen:frame() or f
+    local bottom = math.min(f.y + f.h, sf.y + sf.h)
+    if frame.y <= bottom - 120 then return false end
+    if math.abs(frame.x - point.x) <= 2 then return true end
+    -- Dock on the right or left can clamp the parked window against sf's edge.
+    local parkedRight = point.x >= f.x + f.w / 2
+    if parkedRight then return frame.x >= sf.x + sf.w - 4 end
+    return (frame.x + frame.w) <= sf.x + 4
 end
 
 local function settle()
@@ -446,6 +460,11 @@ local function nativeBackground(id)
     return true
 end
 
+local function forgetScroll(id)
+    local Scroll = package.loaded["hyprspoon.scroll"]
+    if Scroll and Scroll.forget then Scroll.forget(id) end
+end
+
 -- Moves a window into its workspace's corner, remembering where it was the
 -- first time. Its tile is the frame when it has one (no accessibility read).
 -- Parking and unparking go through Util.setFrame like tiling does, so they
@@ -455,6 +474,8 @@ local function park(win, n)
     local id = win and win:id()
     if not id then return end
     if nativeBackground(id) then parked[id] = nil return end
+    local uuid = displayOf(n)
+    if not (uuid and connected[uuid]) then return end
     local frame = parked[id]
     if not frame then
         local f = Tree.rectFor(id) or win:frame()
@@ -467,29 +488,44 @@ local function park(win, n)
     S.windowInfo[id] = nil
     settle()
     Border.forget(id)
-    local uuid = displayOf(n)
-    if not (uuid and connected[uuid]) then return end
     local p = parkPoint(uuid, frame)
     Util.setFrame(win, { x = p.x, y = p.y, w = frame.w, h = frame.h }, 0)
 end
 
--- Puts a parked window back. Tiles are left to the retile that follows;
--- anything else returns to its frame, centred on its display if that frame
--- is on a display that has gone.
+-- Puts a parked window back. Tiles on an active, tiled workspace are left to
+-- the retile that follows (with that workspace's signature invalidated so
+-- the retile never skips placing it); anything else returns to its frame,
+-- centred on its display if that frame is on a display that has gone.
 local function unpark(win)
     local id = win and win:id()
     if not id then return end
     if nativeBackground(id) then parked[id] = nil return end
     local frame = parked[id]
     parked[id] = nil
+    Discover.cancelLayoutCheck(id)
     Border.sync()
     S.applied[id] = nil
     S.windowInfo[id] = nil
-    if not frame or (S.tilingEnabled and not S.autoFloat[id] and Tree.findByID(id)) then return end
+    if not frame then return end
+    local n = of[id]
+    local uuid = n and shown[n]
+    local key = n and ("ws" .. tostring(n))
+    local inOwnTree = false
+    if key and S.trees and S.trees[key] and Tree.treeContains then
+        inOwnTree = Tree.treeContains(S.trees[key], id)
+    elseif Tree.findByID then
+        local path, _, foundKey = Tree.findByID(id)
+        inOwnTree = path ~= nil and (foundKey == nil or foundKey == key)
+    end
+    if S.tilingEnabled and not S.autoFloat[id] and uuid and not behind[n] and active[uuid] == n
+       and key and not (S.untiled and S.untiled[key]) and inOwnTree
+       and not (Layout.isHeld and Layout.isHeld()) then
+        if Layout.invalidate then Layout.invalidate(key) end
+        return
+    end
 
-    local uuid = of[id] and shown[of[id]]
     local screen = uuid and connected[uuid]
-    if screen then
+    if screen and Util.pointInFrame then
         local sf = screen:frame()
         if not Util.pointInFrame({ x = frame.x + frame.w / 2, y = frame.y + frame.h / 2 }, sf) then
             frame.x = sf.x + (sf.w - frame.w) / 2
@@ -500,21 +536,23 @@ local function unpark(win)
     Util.setFrame(win, frame, 0)
 end
 
--- Check saved IDs against the on-screen list first. A missing ID needs
--- one all-window query: other Spaces and hidden apps aren't on screen.
--- Without the native query (or if it fails), nil means keep uncertain IDs.
--- Neither query uses accessibility, which stalls the slide animations.
+-- Queries WindowServer window IDs across all Spaces and hidden apps via
+-- frames.liveIDs() (bare uint32 IDs, no CFDictionary/AX overhead). Falls back
+-- to hs.window.list(true) only when the native query is unavailable or fails,
+-- returning nil if any tracked ID is off-screen so uncertain IDs are kept.
 local function liveIDs(ids, others)
+    local frames = Util.native("frames")
+    if frames and frames.liveIDs then
+        local live = frames.liveIDs()
+        if live then return live end
+    end
     local live = {}
     for _, w in ipairs(hs.window.list(true) or {}) do
         if w.kCGWindowNumber then live[w.kCGWindowNumber] = true end
     end
     for _, tracked in ipairs({ ids, others }) do
         for id in pairs(tracked) do
-            if not live[id] then
-                local frames = Util.native("frames")
-                return frames and frames.liveIDs and frames.liveIDs()
-            end
+            if not live[id] then return nil end
         end
     end
     return live
@@ -548,6 +586,7 @@ local function sync(force, keepScratchpads)
                 end
             end
             if Discover.forget then Discover.forget(id) end
+            forgetScroll(id)
             if Slide.forgetWindow then Slide.forgetWindow(id) end
             if Border.forget then Border.forget(id) end
         end
@@ -559,14 +598,33 @@ local function sync(force, keepScratchpads)
 
     -- Every pinned window, not just those listed: a hidden app's too.
     for id in pairs(pinned) do follow(id) end
+    local seen = {}
     for _, win in ipairs(Util.managedWindows()) do
         local id = win:id()
-        local n = of[id]
-        if n then
-            if shown[n] and not groupHidden(id) then
-                if parked[id] then unpark(win) end
-            elseif force or not parked[id] then
-                park(win, n)
+        if id then
+            seen[id] = true
+            local n = of[id]
+            if n then
+                if shown[n] and not groupHidden(id) then
+                    if parked[id] then unpark(win) end
+                elseif force or not parked[id] then
+                    park(win, n)
+                end
+            end
+        end
+    end
+    -- A live window temporarily missing from windowFilter (e.g. transient
+    -- filter glitch or AX kind retry) must still unpark when its workspace
+    -- comes back and park when its workspace leaves.
+    for id, n in pairs(of) do
+        if not seen[id] and not nativeBackground(id) then
+            local win = Util.winByID and Util.winByID[id]
+            if win and win:id() == id then
+                if shown[n] and not groupHidden(id) then
+                    if parked[id] then unpark(win) end
+                elseif force or not parked[id] then
+                    park(win, n)
+                end
             end
         end
     end
@@ -595,6 +653,7 @@ local function bringMembers(id, n)
         -- never-shown members the workspace and discard old parking state.
         for _, m in ipairs(leaf.members) do
             of[m] = n
+            forgetScroll(m)
             if m ~= leaf.windowID then parked[m], pins[m] = nil, nil end
         end
         return
@@ -603,6 +662,7 @@ local function bringMembers(id, n)
         local was = of[m]
         if m ~= id and was ~= nil and was ~= n then
             of[m] = n
+            forgetScroll(m)
             if parked[m] and displayOf(was) ~= displayOf(n) then
                 local win = Util.windowFor(m)
                 if win then park(win, n) end
@@ -645,6 +705,7 @@ local function claim(win, uuid)
     end
     if wanted and wanted ~= 0 and wanted ~= active[uuid] then
         of[id] = wanted
+        forgetScroll(id)
         if focusedEmpty and active[focusedEmpty] == wanted then focusedEmpty = nil end
         if not home[wanted] then home[wanted] = homeFor(wanted) end
         local to = shown[wanted]
@@ -665,7 +726,7 @@ local function claim(win, uuid)
             end)
         end
         save()
-        return to
+        return not behind[wanted] and to or nil
     end
     local now = hs.timer.secondsSinceEpoch()
     if pins[id] and pins[id] < now then pins[id] = nil end
@@ -673,12 +734,13 @@ local function claim(win, uuid)
         local was = n
         n = active[uuid]
         of[id] = n
+        if was and was ~= n then forgetScroll(id) end
         if uuid == focusedEmpty then focusedEmpty = nil end
         -- Moved to another display: its set comes along.
         if was then bringMembers(id, n) end
         save()
     end
-    return shown[n]
+    return not behind[n] and shown[n] or nil
 end
 
 -- Claims every visible window still without a workspace, so a switch leaves
@@ -699,6 +761,8 @@ function M.exchange(a, b)
     local until_ = hs.timer.secondsSinceEpoch() + 1
     local na, nb = of[a], of[b]
     of[a], of[b] = nb, na
+    forgetScroll(a)
+    forgetScroll(b)
     pins[a], pins[b] = until_, until_
     S.windowInfo[a], S.windowInfo[b] = nil, nil
     if nb then bringMembers(a, nb) end
@@ -776,9 +840,10 @@ end
 -- captured mid-way if the workspace (or scratchpad) is left again straight
 -- after, so it slides back in later with windows out of place.
 local function tileUnder(slid)
-    S.instantLayout = slid or nil
+    local prev = S.instantLayout
+    S.instantLayout = prev or slid or nil
     Layout.tileNow()
-    S.instantLayout = nil
+    S.instantLayout = prev
 end
 
 -- Puts away the scratchpad showing on display `uuid`, back to the
@@ -843,7 +908,9 @@ local function showScratchpad(n, uuid)
     table.sort(wins, function(a, b) return (rank[a:id()] or math.huge) > (rank[b:id()] or math.huge) end)
     if top and #wins == 1 and not S.spaceFocusWin then S.spaceFocusWin = wins[1] end
     focusWorkspace(n, uuid ~= pointerUUID())
-    for _, win in ipairs(wins) do win:raise() end
+    for _, win in ipairs(wins) do
+        if Util.raiseWindow then Util.raiseWindow(win) else win:raise() end
+    end
     Hud.switched(uuid)
 end
 
@@ -946,6 +1013,7 @@ function M.moveToWorkspace(n)
     -- Set home before bringMembers so parked members know the target display.
     if not home[n] and to then home[n] = to end
     of[id] = n
+    forgetScroll(id)
     bringMembers(id, n)
     save()
     if to ~= from then
@@ -975,6 +1043,7 @@ function M.moveToWorkspaceSilent(n)
     local from = (current and shown[current]) or pointerUUID()
     if not home[n] then home[n] = homeFor(n) end
     of[id] = n
+    forgetScroll(id)
     bringMembers(id, n)
     if shown[n] then
         if shown[n] ~= from then
@@ -1574,6 +1643,7 @@ function M.adopt(ids, key)
     local now = hs.timer.secondsSinceEpoch()
     for _, id in ipairs(ids) do
         of[id], pins[id] = n, now + 1
+        forgetScroll(id)
         S.windowInfo[id] = nil
     end
     save()
@@ -1627,6 +1697,7 @@ function M.sendWindowToWorkspace(win, n)
     if not home[n] then home[n] = homeFor(n) end
     local targetUUID = displayOf(n)
     of[id] = n
+    forgetScroll(id)
     bringMembers(id, n)
     if current then
         local oldKey = "ws" .. tostring(current)
@@ -1674,6 +1745,70 @@ function M.sendWindowToWorkspace(win, n)
     S.instantLayout = prevInstant
     hideEmptyScratchpads()
     return true
+end
+
+-- Applies a late-matched title rule's `pin` / `workspace` fields to a live window.
+function M.applyRule(win, rule)
+    local id = win and win:id()
+    if not id or not rule then return false end
+    local changed = false
+    if rule.pin and not pinned[id] then
+        M.setPinned(win, true)
+        changed = true
+    end
+    local wanted = number(rule.workspace)
+    if wanted and wanted ~= 0 and of[id] ~= wanted and not (pinned[id] and not shown[wanted]) then
+        refresh()
+        if not home[wanted] then home[wanted] = homeFor(wanted) end
+        local from = of[id] and displayOf(of[id])
+        of[id] = wanted
+        forgetScroll(id)
+        bringMembers(id, wanted)
+        local to = shown[wanted]
+        if to and to ~= from and connected[to] then
+            pins[id] = hs.timer.secondsSinceEpoch() + 1
+            S.windowInfo[id] = nil
+            win:moveToScreen(connected[to], false, true, 0)
+        elseif not to then
+            park(win, wanted)
+        end
+        if not rule.silent then
+            S.spaceFocusWin = win
+            if ruleSwitchTimer then ruleSwitchTimer:stop() end
+            local target = wanted
+            ruleSwitchTimer = hs.timer.doAfter(0, function()
+                ruleSwitchTimer = nil
+                M.gotoWorkspace(target)
+            end)
+        end
+        save()
+        changed = true
+    end
+    return changed
+end
+
+function M.reconcile()
+    refresh()
+    sync(true)
+end
+
+-- Diagnostic snapshot for spoon.hyprspoon:doctor().
+function M.diagnostics()
+    local stranded, parkedCount, wsCount = {}, 0, 0
+    for _ in pairs(home) do wsCount = wsCount + 1 end
+    for id in pairs(parked) do
+        parkedCount = parkedCount + 1
+        local n = of[id]
+        if n and shown[n] and not groupHidden(id) then
+            stranded[#stranded + 1] = id
+        end
+    end
+    table.sort(stranded)
+    return {
+        strandedParked = stranded,
+        parkedCount = parkedCount,
+        workspaceCount = wsCount,
+    }
 end
 
 function M.start()

@@ -44,41 +44,72 @@ end
 -- list is consulted as well.
 local dirtyPids = {}
 local eventWindows = {}
+local nativeWindows = {}
+local appCache = {}
+local snapshot, snapshotPending, snapshotQueued, stopped = nil, false, false, false
 local BSP_DIRTY_FOR = 3
+local BSP_APP_CACHE_TTL = 0.1
+local repairBackoff = {}
+local generation = 0
+S.nativeBackground = {}
 
-local function markDirty(win)
+local function markDirty(win, closed)
     if S.tilingEnabled == false then return end
     local pid, id = win and win:pid(), win and win:id()
     if pid and id then
-        eventWindows[pid] = eventWindows[pid] or {}
-        eventWindows[pid][id] = win
+        if not closed then
+            eventWindows[pid] = eventWindows[pid] or {}
+            eventWindows[pid][id] = win
+        elseif eventWindows[pid] then
+            eventWindows[pid][id] = nil
+        end
         dirtyPids[pid] = hs.timer.secondsSinceEpoch() + BSP_DIRTY_FOR
         if M.observe then M.observe() end
     end
 end
 
+local function evictFromAppCache(cached, id)
+    if not cached then return end
+    if cached.winIDs then cached.winIDs[id] = nil end
+    if cached.wins then
+        for i = #cached.wins, 1, -1 do
+            local w = cached.wins[i]
+            if not w or w:id() == id then table.remove(cached.wins, i) end
+        end
+    end
+    if cached.shown then
+        for i = #cached.shown, 1, -1 do
+            if cached.shown[i].id == id then table.remove(cached.shown, i) end
+        end
+    end
+end
+
 local function forget(id)
     if not id then return end
+    local pid = (Util.pidByID and Util.pidByID[id]) or (nativeWindows[id] and nativeWindows[id].pid)
     nativeWindows[id] = nil
     if S.nativeBackground then S.nativeBackground[id] = nil end
-    local pid = Util.pidByID and Util.pidByID[id]
-    if pid and eventWindows[pid] then
-        eventWindows[pid][id] = nil
+    if S.nativeShown then
+        for i = #S.nativeShown, 1, -1 do
+            if S.nativeShown[i].id == id then table.remove(S.nativeShown, i) end
+        end
+    end
+    if pid then
+        if eventWindows[pid] then eventWindows[pid][id] = nil end
+        evictFromAppCache(appCache[pid], id)
+        if snapshot and snapshot[pid] then snapshot[pid][id] = nil end
     else
         for _, recent in pairs(eventWindows) do recent[id] = nil end
+        for _, cached in pairs(appCache) do evictFromAppCache(cached, id) end
+        if snapshot then
+            for _, states in pairs(snapshot) do states[id] = nil end
+        end
     end
 end
 
 -- AXWindows and tab bars are expensive and can time out. Quiet apps reuse
 -- their records; events allow short-lived refreshes and a WindowServer
 -- state change bypasses the TTL so switches and merges are seen promptly.
-local appCache = {}
-local BSP_APP_CACHE_TTL = 0.1
-local nativeWindows = {}
-local repairBackoff = {}
-local snapshot, snapshotPending, stopped = nil, false, false
-local generation = 0
-S.nativeBackground = {}
 
 local function appWindows(pid, app)
     local ok, windows = pcall(function() return app:allWindows() end)
@@ -133,32 +164,41 @@ local function handoff(win)
 end
 
 local function requestSnapshot(frames)
-    if stopped or snapshotPending or not (frames and frames.tabSnapshot) then return end
+    if stopped or not (frames and frames.tabSnapshot) then return end
+    if snapshotPending then
+        snapshotQueued = true
+        return
+    end
     snapshotPending = true
+    snapshotQueued = false
     local epoch = generation
     frames.tabSnapshot(function(result)
         if stopped or epoch ~= generation then return end
         snapshotPending = false
-        if not result then return end
-        local changed = snapshot == nil
-        if not changed then
-            for pid, states in pairs(result) do
-                if not statesEqual(states, snapshot[pid]) then changed = true break end
+        local rerun = snapshotQueued
+        snapshotQueued = false
+        if result then
+            local changed = snapshot == nil
+            if not changed then
+                for pid, states in pairs(result) do
+                    if not statesEqual(states, snapshot[pid]) then changed = true break end
+                end
+            end
+            if not changed then
+                for pid in pairs(snapshot) do
+                    if not result[pid] then changed = true break end
+                end
+            end
+            snapshot = result
+            -- A normal coalesced pass is safe during Space arrivals. It does not
+            -- lay out the old filter list synchronously inside an arrival event.
+            if changed then
+                local Layout = require("hyprspoon.layout")
+                Layout.scheduleRetile(false)
+                Layout.snapshotChanged(result)
             end
         end
-        if not changed then
-            for pid in pairs(snapshot) do
-                if not result[pid] then changed = true break end
-            end
-        end
-        snapshot = result
-        -- A normal coalesced pass is safe during Space arrivals. It does not
-        -- lay out the old filter list synchronously inside an arrival event.
-        if changed then
-            local Layout = require("hyprspoon.layout")
-            Layout.scheduleRetile(false)
-            Layout.snapshotChanged(result)
-        end
+        if rerun then requestSnapshot(frames) end
     end)
 end
 
@@ -208,6 +248,14 @@ local function withRecentlyChangedApps(windows)
     end
     local frames = Util.native("frames")
     requestSnapshot(frames)
+    local liveSet = nil
+    local function aliveID(id)
+        if liveSet == nil then
+            liveSet = (frames and frames.liveIDs and frames.liveIDs()) or false
+        end
+        if liveSet then return liveSet[id] == true end
+        return not Util.isWindowAlive or Util.isWindowAlive(id)
+    end
     local previousBackground = S.nativeBackground
     local previousShown = {}
     for _, w in ipairs(S.nativeShown or {}) do previousShown[w.id] = true end
@@ -218,7 +266,14 @@ local function withRecentlyChangedApps(windows)
             local states = snapshot and (snapshot[pid] or {})
             local signature = stateSignature(states)
             local cached = appCache[pid]
-            local changed = not cached or cached.signature ~= signature
+            local missingFromCache = false
+            if cached and cached.winIDs then
+                for _, win in ipairs(filtered[pid] or {}) do
+                    local id = win:id()
+                    if id and not cached.winIDs[id] then missingFromCache = true break end
+                end
+            end
+            local changed = not cached or cached.signature ~= signature or missingFromCache
             if changed or (dirtyPids[pid] and now - cached.time >= BSP_APP_CACHE_TTL) then
                 -- Empty/failed AXWindows is uncertainty, not evidence of closure.
                 local listed, verified = appWindows(pid, app)
@@ -229,23 +284,31 @@ local function withRecentlyChangedApps(windows)
                 end
                 for _, win in ipairs(filtered[pid] or {}) do
                     local id = win:id()
-                    if id and states and states[id] == "shown" and not included[id] then
+                    if id and (not states or states[id] == "shown") and not included[id] then
                         wins[#wins + 1], included[id] = win, true
                     end
                 end
                 cached = { time = now, signature = signature, shown = {}, wins = wins,
-                    failed = listed == nil }
+                    winIDs = included, failed = listed == nil }
                 appCache[pid] = cached
+                local shownWins, shownIDs = {}, {}
                 for _, win in ipairs(wins) do
                     local id = win:id()
                     if id and (not states or states[id] == "shown" or states[id] == "unknown")
                        and ((verified and verified[id]) or (win:isStandard() and win:isVisible()))
                        and not win:isMinimized() then
-                        nativeWindows[id] = { pid = pid, title = win:title() }
-                        local titles = frames and frames.tabButtons and frames.tabButtons(pid, id) or {}
-                        cached.shown[#cached.shown + 1] = { id = id, pid = pid, win = win,
-                            frame = win:frame(), titles = titles, count = math.max(1, #titles) }
+                        shownWins[#shownWins + 1] = { id = id, win = win }
+                        shownIDs[#shownIDs + 1] = id
                     end
+                end
+                local shownBounds = (#shownIDs > 0 and frames and frames.bounds and frames.bounds(shownIDs)) or nil
+                for _, item in ipairs(shownWins) do
+                    local id, win = item.id, item.win
+                    nativeWindows[id] = { pid = pid, title = win:title() }
+                    local titles = frames and frames.tabButtons and frames.tabButtons(pid, id) or {}
+                    cached.shown[#cached.shown + 1] = { id = id, pid = pid, win = win,
+                        frame = (shownBounds and shownBounds[id]) or win:frame(),
+                        titles = titles, count = math.max(1, #titles) }
                 end
             end
             local known, wanted, windowCount = {}, {}, 0
@@ -282,19 +345,30 @@ local function withRecentlyChangedApps(windows)
             end
             for _, w in ipairs(cached.shown) do S.nativeShown[#S.nativeShown + 1] = w end
             -- Keep the filter's windows when the app list times out or lags.
-            -- Only WindowServer evidence can suppress an otherwise valid one.
-            for _, list in ipairs({ cached.wins, filtered[pid] or {} }) do
-                for _, win in ipairs(list) do
-                    local id = win:id()
-                    if id and not seen[id] and (not states or states[id] == "shown"
-                       or states[id] == "unknown" or background[id]) then
+            -- Only positive WindowServer evidence ("other" Space or unverified
+            -- "tab") can suppress a live filter window: newly created windows
+            -- (before the async snapshot finishes) and floating/modal panels
+            -- (layer != 0, omitted from tabSnapshot) have states[id] == nil.
+            for _, win in ipairs(cached.wins) do
+                local id = win:id()
+                if id and not seen[id] and (not states or states[id] == "shown"
+                   or states[id] == "unknown" or background[id]) then
+                    out[#out + 1], seen[id] = win, true
+                end
+            end
+            for _, win in ipairs(filtered[pid] or {}) do
+                local id = win:id()
+                if id and not seen[id] then
+                    local st = states and states[id]
+                    if not states or st == "shown" or st == "unknown" or background[id]
+                       or (st == nil and aliveID(id)) then
                         out[#out + 1], seen[id] = win, true
                     end
                 end
             end
             for id, d in pairs(nativeWindows) do
                 if d.pid == pid then
-                    if states and not states[id] then
+                    if states and not states[id] and not seen[id] then
                         nativeWindows[id] = nil
                     elseif not states and not cached.failed and not seen[id] then
                         nativeWindows[id] = nil
@@ -409,13 +483,30 @@ local function learnTabs()
     if changed then S.keyIndex = {} Tree.saveTrees() end
 end
 
+local passBounds, passScreens = nil, nil
+
 local function windowInfoFor(win)
     local id = win:id()
     if not id then return {} end
     local info = S.windowInfo[id]
     if info then return info end
-    local screen = win:screen()
-    info = { uuid = screen and screen:getUUID(), full = win:isFullScreen() }
+    local uuid = nil
+    local b = passBounds and passBounds[id]
+    if b and b.w and b.h and b.w > 0 and b.h > 0 and passScreens then
+        local cx, cy = b.x + b.w / 2, b.y + b.h / 2
+        for _, sf in ipairs(passScreens) do
+            local f = sf.frame
+            if cx >= f.x and cx < f.x + f.w and cy >= f.y and cy < f.y + f.h then
+                uuid = sf.uuid
+                break
+            end
+        end
+    end
+    if not uuid then
+        local screen = win:screen()
+        uuid = screen and screen:getUUID()
+    end
+    info = { uuid = uuid, full = win:isFullScreen() }
     -- Found to be in or out of full screen without an event (already full
     -- screen when hyprspoon started, or first met on its Space after a
     -- swipe): the rings follow.
@@ -495,6 +586,26 @@ local function windowsByScreen(onlyUUID)
     local isBackgroundTab = backgroundTabs(allWindows)
     for id in pairs(S.nativeBackground) do S.openIDs[id] = true end
 
+    local needBounds = {}
+    for _, win in ipairs(allWindows) do
+        local id = win:id()
+        if id and not S.windowInfo[id] and not S.nativeBackground[id] then
+            needBounds[#needBounds + 1] = id
+        end
+    end
+    local framesMod = #needBounds > 0 and Util.native("frames") or nil
+    local wsBounds = framesMod and framesMod.bounds and framesMod.bounds(needBounds) or nil
+    local screenFrames = nil
+    if wsBounds and hs and hs.screen and hs.screen.allScreens then
+        screenFrames = {}
+        for _, s in ipairs(hs.screen.allScreens()) do
+            local ff = s.fullFrame and s:fullFrame() or (s.frame and s:frame())
+            local suuid = s.getUUID and s:getUUID()
+            if ff and suuid then screenFrames[#screenFrames + 1] = { uuid = suuid, frame = ff } end
+        end
+    end
+
+    passBounds, passScreens = wsBounds, screenFrames
     for _, win in ipairs(allWindows) do
         local id = win:id()
         if not id then goto continue end
@@ -514,6 +625,7 @@ local function windowsByScreen(onlyUUID)
         end
         ::continue::
     end
+    passBounds, passScreens = nil, nil
 
     -- Stable order for initial tree construction (cache IDs to avoid O(N log N) bridge calls).
     for _, list in pairs(byScreen) do
@@ -542,6 +654,7 @@ local function stop()
     stopped = true
     generation = generation + 1
     snapshotPending = false
+    snapshotQueued = false
     snapshot = nil
     dirtyPids = {}
     eventWindows = {}

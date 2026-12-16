@@ -88,7 +88,9 @@ function M.show(leaf, key, from, to)
         if Border and Border.syncNow then Border.syncNow() end
         -- Straight into the tile before the old member leaves: the retile
         -- would animate it in from off screen, leaving the tile empty.
-        if leaf.windowRect then Util.setFrame(win, leaf.windowRect, 0) end
+        -- Only when the workspace itself is showing: a hidden workspace's
+        -- group switch waits for the workspace switch to unpark it.
+        if leaf.windowRect and not Spaces.isHidden(to) then Util.setFrame(win, leaf.windowRect, 0) end
     end
     local old = Util.windowFor(from)
     if old then Spaces.park(old, Spaces.workspaceOf(from)) end

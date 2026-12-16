@@ -166,6 +166,20 @@ end
 -- Raising a window of the active app also makes it key, so floats of the
 -- focused window's own app are left where the app ordered them; otherwise
 -- they would take focus straight back from their parent.
+local OWN_PID = hs and hs.processInfo and hs.processInfo.processID
+
+local function raiseWindow(win, id, pid)
+    if Util.raiseWindow then
+        Util.raiseWindow(win, id, pid)
+        return
+    end
+    local frames = Util.native and Util.native("frames")
+    if frames and frames.raise and id and pid and pid ~= OWN_PID and frames.raise(pid, id) then
+        return
+    end
+    win:raise()
+end
+
 local function raiseFloatingNow()
     if not S.running.windowFilter or not hasVisibleFloating() then return end
     local focusedID = S.ffmFocusedID
@@ -174,20 +188,20 @@ local function raiseFloatingNow()
         local focused = Util.winByID[focusedID]
         focusedPid = focused and focused:id() == focusedID and focused:pid()
     end
-    local focusedFloat = nil
+    local focusedFloat, focusedFloatId, focusedFloatPid = nil, nil, nil
     for _, win in ipairs(Util.managedWindows()) do
         local id = win:id()
         if S.autoFloat[id] and not Spaces.isHidden(id) then
+            local pid = (Util.pidByID and Util.pidByID[id]) or win:pid()
             -- The focused float goes last so it stays on top of the others.
             if id == focusedID then
-                focusedFloat = win
-            else
-                local pid = (Util.pidByID and Util.pidByID[id]) or win:pid()
-                if pid ~= focusedPid then win:raise() end
+                focusedFloat, focusedFloatId, focusedFloatPid = win, id, pid
+            elseif pid ~= focusedPid then
+                raiseWindow(win, id, pid)
             end
         end
     end
-    if focusedFloat then focusedFloat:raise() end
+    if focusedFloat then raiseWindow(focusedFloat, focusedFloatId, focusedFloatPid) end
 end
 
 -- Debounced, with a second pass: the first can run before a tile that has
@@ -211,11 +225,29 @@ local function stop()
     raiseLater:stop()
 end
 
+-- Applies a late-matched rule (e.g. a title rule once the window's title
+-- settles) unless the user has a saved manual float override.
+local function applyRule(win, rule)
+    local id = win and win:id()
+    if not id or not rule then return false end
+    local saved = savedFloats[tostring(id)]
+    if saved and saved.app == appName(win) then return false end
+    local float = rule.float
+    if rule.pin then float = true end
+    if float == nil then return false end
+    local want = float == true
+    if S.autoFloat[id] == want then return false end
+    S.autoFloat[id] = want
+    if want then placeFloat(win, rule, true) end
+    return true
+end
+
 M.stop = stop
 M.pruneFloats = pruneFloats
 M.rememberFloat = rememberFloat
 M.forgetFloat = forgetFloat
 M.shouldFloat = shouldFloat
+M.applyRule = applyRule
 M.raiseFloating = raiseFloating
 
 return M

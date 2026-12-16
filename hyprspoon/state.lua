@@ -381,6 +381,13 @@ S.defaults = {
     --   swipeSpan = 0.5     share of the trackpad that scrolls a view
     scrolling = false,
 
+    -- Master-stack layout options (layout = "master" or workspaces[n].layout = "master").
+    master = {
+        ratio = 0.55,
+        count = 1,
+        side = "left",
+    },
+
     -- Features still being tried out, off by default. They may change or
     -- go before they graduate to options of their own.
     experimental = {
