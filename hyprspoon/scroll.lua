@@ -642,8 +642,20 @@ function M.arrange(key, tree, area, screen, byID, full)
         if s:getUUID() ~= screen:getUUID() then others[#others + 1] = s:fullFrame() end
     end
     local snap = switching[key]
-    switching[key] = nil
-    local duration = (S.instantLayout or S.dragState or view.pan or snap) and 0 or opt("duration")
+    local anyUnhiding = false
+    local waitingUnhide = false
+    if Spaces.isUnhiding then
+        for _, col in ipairs(cols) do
+            for _, leaf in ipairs(col) do
+                if Spaces.isUnhiding(leaf.windowID) then
+                    anyUnhiding = true
+                    if not byID[leaf.windowID] then waitingUnhide = true end
+                end
+            end
+        end
+    end
+    if not waitingUnhide then switching[key] = nil end
+    local duration = (S.instantLayout or S.dragState or view.pan or snap or anyUnhiding) and 0 or opt("duration")
     -- Every step of a scroll fires windowMoved too.
     settle(duration)
 
@@ -1196,7 +1208,7 @@ end
 -- Resets the focused window's custom height in a stacked column back to auto
 -- (niri's reset-window-height).
 function M.resetWindowHeight(win)
-    local key, cols, ci, wi, leaf = context(win)
+    local key, _, _, _, leaf = context(win)
     if not key or not leaf.windowHeight then return end
     leaf.windowHeight = nil
     Tree.saveTrees()
@@ -1456,17 +1468,8 @@ function M.panBegin(screen)
     return key, view.x
 end
 
--- The swipe has moved the fingers `dx` (fractions of the trackpad's
--- width, positive to the left) since it started at view offset `x0`.
-function M.panTo(key, x0, dx)
-    local view = views[key]
-    local span = opt("swipeSpan")
-    if not view or not view.pan or not span or span <= 0 then return end
-    M.panAt(key, x0 + dx * view.viewW / span)
-end
-
 -- Holds the view of workspace `key`, panning, at offset `x`.
-function M.panAt(key, x)
+local function panAt(key, x)
     local view = views[key]
     if not view or not view.pan or #view.starts == 0 then return end
     local total = view.starts[#view.starts] + view.widths[#view.widths]
@@ -1478,6 +1481,15 @@ function M.panAt(key, x)
             panArrange(key)
         end)
     end
+end
+
+-- The swipe has moved the fingers `dx` (fractions of the trackpad's
+-- width, positive to the left) since it started at view offset `x0`.
+function M.panTo(key, x0, dx)
+    local view = views[key]
+    local span = opt("swipeSpan")
+    if not view or not view.pan or not span or span <= 0 then return end
+    panAt(key, x0 + dx * view.viewW / span)
 end
 
 -- The fingers lifted, moving at `v` views a second (positive to the
@@ -1647,7 +1659,7 @@ function M.onScrollWheel(e)
     p.lastAt = now
     p.samples[#p.samples + 1] = { t = now, x = p.x }
     if #p.samples > 8 then table.remove(p.samples, 1) end
-    M.panAt(p.key, p.x)
+    panAt(p.key, p.x)
     return true
 end
 

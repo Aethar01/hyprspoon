@@ -3,7 +3,7 @@
 // Loaded by hyprspoon/border.lua as hyprspoon.native.border (build: make -C hyprspoon/native).
 //
 // Lua functions: set(ids, opacityByID), focus(id, duration), active(), bar(id, spec), title(id, n, text),
-// overview(on), watch(ids), previewer(), style(options), stop(),
+// watch(ids), previewer(), style(options), stop(),
 // mask(optionsOrFalse), remask(). mask returns whether masking is enabled
 // (macOS 13+); remask waits for a fresh snapshot and full mask recomputation
 // for benchmarks. Without this module, border.lua draws no rings.
@@ -1980,16 +1980,6 @@ static int l_remask(lua_State *L) {
     return 0;
 }
 
-// overview(): whether Mission Control or Exposé is taken to be up (the
-// rings hidden), and whether WindowServer reports windows coming and going.
-static int l_overview(lua_State *L) {
-    __block bool up = false;
-    dispatch_sync(queue, ^{ up = overview; });
-    lua_pushboolean(L, up);
-    lua_pushboolean(L, connectionRegistered[0] && connectionRegistered[1]);
-    return 2;
-}
-
 // active(): the focused window, or nil.
 static int l_active(lua_State *L) {
     if (activeAsked) lua_pushinteger(L, activeAsked);
@@ -2318,7 +2308,6 @@ int luaopen_hyprspoon_native_border(lua_State *L) {
         { "active", l_active },
         { "bar", l_bar },
         { "title", l_title },
-        { "overview", l_overview },
         { "watch", l_watch },
         { "previewer", l_previewer },
         { "mask", l_mask },

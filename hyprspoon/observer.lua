@@ -86,7 +86,7 @@ function M.new(ignoreApps, nativeOverride)
         end
     end
 
-    local function resolveWindow(wid, pid, appName, allowStub)
+    local function resolveWindow(wid, pid, appName)
         if not wid or wid == 0 then return nil end
         local cached = winCache[wid]
         if cached then
@@ -130,9 +130,6 @@ function M.new(ignoreApps, nativeOverride)
                 return w
             end
         end
-        if allowStub then
-            return makeDeadStub(wid, pid, appName)
-        end
         return nil
     end
 
@@ -157,7 +154,7 @@ function M.new(ignoreApps, nativeOverride)
             return
         end
 
-        local win = resolveWindow(wid, pid, appName, false)
+        local win = resolveWindow(wid, pid, appName)
         if not win then return end
 
         if kind == "focused" then
@@ -213,7 +210,7 @@ function M.new(ignoreApps, nativeOverride)
                 seen[wid] = true
                 local w = winCache[wid]
                 if not w then
-                    w = resolveWindow(wid, 0, "", false)
+                    w = resolveWindow(wid, 0, "")
                     if w then
                         local app = w.application and w:application()
                         local name = app and app.name and app:name() or ""

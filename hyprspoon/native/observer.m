@@ -240,9 +240,73 @@ static _Atomic pid_t gActivePid = 0;
 static _Atomic uint32_t gFocusedWid = 0;
 static _Atomic pid_t gFocusedPid = 0;
 
-static id gWsObserver = nil;
+#define WS_TOKEN_COUNT 6
+static id gWsTokens[WS_TOKEN_COUNT] = { nil };
 static bool gSLCreateRegistered = false;
 static bool gSLDestroyRegistered = false;
+
+static dispatch_group_t gWorkGroup = NULL;
+static dispatch_queue_t gTimerQueue = NULL;
+static dispatch_queue_t gObsQueue = NULL;
+
+// Heap-allocated AX notification names: HIServices retains the CFStringRef
+// passed to AXObserverAddNotification and may inspect/CFRelease it on an
+// internal async GCD queue (__processObserverForRemoteProcessNotifications)
+// even after hs.reload() calls dlclose() on observer.so. Compile-time CFSTR()
+// literals live in observer.so's __DATA.__cfstring and become unmapped memory
+// after dlclose(); heap CFStrings stay valid until HIServices releases them.
+static CFStringRef gNotifCreated = NULL;
+static CFStringRef gNotifDestroyed = NULL;
+static CFStringRef gNotifFocused = NULL;
+static CFStringRef gNotifMinimized = NULL;
+static CFStringRef gNotifDeminiaturized = NULL;
+static CFStringRef gNotifTitleChanged = NULL;
+
+static void initNotifStrings(void) {
+    if (gNotifCreated) return;
+    gNotifCreated = CFStringCreateWithCString(kCFAllocatorDefault, "AXWindowCreated", kCFStringEncodingUTF8);
+    gNotifDestroyed = CFStringCreateWithCString(kCFAllocatorDefault, "AXUIElementDestroyed", kCFStringEncodingUTF8);
+    gNotifFocused = CFStringCreateWithCString(kCFAllocatorDefault, "AXFocusedWindowChanged", kCFStringEncodingUTF8);
+    gNotifMinimized = CFStringCreateWithCString(kCFAllocatorDefault, "AXWindowMiniaturized", kCFStringEncodingUTF8);
+    gNotifDeminiaturized = CFStringCreateWithCString(kCFAllocatorDefault, "AXWindowDeminiaturized", kCFStringEncodingUTF8);
+    gNotifTitleChanged = CFStringCreateWithCString(kCFAllocatorDefault, "AXTitleChanged", kCFStringEncodingUTF8);
+}
+
+static void releaseNotifStrings(void) {
+    if (gNotifCreated) { CFRelease(gNotifCreated); gNotifCreated = NULL; }
+    if (gNotifDestroyed) { CFRelease(gNotifDestroyed); gNotifDestroyed = NULL; }
+    if (gNotifFocused) { CFRelease(gNotifFocused); gNotifFocused = NULL; }
+    if (gNotifMinimized) { CFRelease(gNotifMinimized); gNotifMinimized = NULL; }
+    if (gNotifDeminiaturized) { CFRelease(gNotifDeminiaturized); gNotifDeminiaturized = NULL; }
+    if (gNotifTitleChanged) { CFRelease(gNotifTitleChanged); gNotifTitleChanged = NULL; }
+}
+
+#define MAX_TIMERS 64
+static dispatch_source_t gTimers[MAX_TIMERS];
+static int gTimerCount = 0;
+static os_unfair_lock gTimersLock = OS_UNFAIR_LOCK_INIT;
+
+enum {
+    MAIN_EVENT = 1,
+    MAIN_ATTACH_OBS,
+    MAIN_ATTACH_PID,
+};
+
+typedef struct MainWork {
+    int kind;
+    uint64_t gen;
+    char eventKind[32];
+    uint32_t wid;
+    pid_t pid;
+    char appName[128];
+    AXObserverRef obs;
+    struct MainWork *next;
+} MainWork;
+
+static os_unfair_lock gMainLock = OS_UNFAIR_LOCK_INIT;
+static CFRunLoopSourceRef gMainSource = NULL;
+static MainWork *gMainHead = NULL;
+static MainWork *gMainTail = NULL;
 
 static void *packRefcon(pid_t pid, uint32_t wid) {
     return (void *)(uintptr_t)(((uint64_t)(uint32_t)pid << 32) | (uint64_t)wid);
@@ -277,21 +341,95 @@ static int findWidIndex(const ObservedApp *a, uint32_t wid) {
 }
 
 // ---------------------------------------------------------------------------
-// Main-thread execution & synchronous/async Lua event delivery
+// Main-thread delivery (CFRunLoopSource) & cancelable timers
 // ---------------------------------------------------------------------------
 
-static void runOnMain(void (^block)(void)) {
-    if (pthread_main_np()) {
-        block();
+static void attachApp(NSRunningApplication *app, bool scanWindows, bool emitInitial);
+
+static void pushMainWork(MainWork *w) {
+    if (!w) return;
+    bool queued = false;
+    os_unfair_lock_lock(&gMainLock);
+    if (gMainSource) {
+        if (gMainTail) gMainTail->next = w;
+        else gMainHead = w;
+        gMainTail = w;
+        CFRunLoopSourceSignal(gMainSource);
+        queued = true;
+    }
+    os_unfair_lock_unlock(&gMainLock);
+    if (queued) {
+        CFRunLoopWakeUp(CFRunLoopGetMain());
         return;
     }
-    CFRunLoopRef mainLoop = CFRunLoopGetMain();
-    void (^copy)(void) = Block_copy(block);
-    CFRunLoopPerformBlock(mainLoop, kCFRunLoopCommonModes, ^{
-        copy();
-        Block_release(copy);
-    });
-    CFRunLoopWakeUp(mainLoop);
+    // Stopped before queuing: release any retained CF objects immediately.
+    if (w->obs) CFRelease(w->obs);
+    free(w);
+}
+
+static void drainMainWork(bool execute) {
+    os_unfair_lock_lock(&gMainLock);
+    MainWork *head = gMainHead;
+    gMainHead = gMainTail = NULL;
+    os_unfair_lock_unlock(&gMainLock);
+
+    while (head) {
+        MainWork *w = head;
+        head = w->next;
+        switch (w->kind) {
+            case MAIN_EVENT:
+                if (execute && atomic_load(&gRunning) && atomic_load(&gGeneration) == w->gen
+                    && luaCallbackPush(&gCallback)) {
+                    lua_pushstring(gCallback.L, w->eventKind);
+                    lua_pushinteger(gCallback.L, (lua_Integer)w->wid);
+                    lua_pushinteger(gCallback.L, (lua_Integer)w->pid);
+                    lua_pushstring(gCallback.L, w->appName);
+                    luaCallbackCall(&gCallback, 4);
+                }
+                break;
+            case MAIN_ATTACH_OBS:
+                if (execute && atomic_load(&gRunning) && atomic_load(&gGeneration) == w->gen && w->obs) {
+                    CFRunLoopAddSource(
+                        CFRunLoopGetMain(),
+                        AXObserverGetRunLoopSource(w->obs),
+                        kCFRunLoopCommonModes
+                    );
+                }
+                if (w->obs) CFRelease(w->obs);
+                break;
+            case MAIN_ATTACH_PID:
+                if (execute && atomic_load(&gRunning) && atomic_load(&gGeneration) == w->gen) {
+                    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:w->pid];
+                    if (app) attachApp(app, true, false);
+                }
+                break;
+        }
+        free(w);
+    }
+}
+
+static void mainSourcePerform(void *info) {
+    (void)info;
+    drainMainWork(true);
+}
+
+static void enqueueMainAttachObs(AXObserverRef obs, uint64_t gen) {
+    if (!obs) return;
+    MainWork *w = calloc(1, sizeof(MainWork));
+    if (!w) { CFRelease(obs); return; }
+    w->kind = MAIN_ATTACH_OBS;
+    w->gen = gen;
+    w->obs = obs; // transfers caller's retain
+    pushMainWork(w);
+}
+
+static void enqueueMainAttachPid(pid_t pid, uint64_t gen) {
+    MainWork *w = calloc(1, sizeof(MainWork));
+    if (!w) return;
+    w->kind = MAIN_ATTACH_PID;
+    w->pid = pid;
+    w->gen = gen;
+    pushMainWork(w);
 }
 
 static void emitLuaEvent(const char *kind, uint32_t wid, pid_t pid, const char *appName, uint64_t gen) {
@@ -305,21 +443,81 @@ static void emitLuaEvent(const char *kind, uint32_t wid, pid_t pid, const char *
         }
         return;
     }
-    char *kindCopy = kind ? strdup(kind) : NULL;
-    char *nameCopy = appName ? strdup(appName) : NULL;
-    CFRunLoopRef mainLoop = CFRunLoopGetMain();
-    CFRunLoopPerformBlock(mainLoop, kCFRunLoopCommonModes, ^{
-        if (atomic_load(&gRunning) && atomic_load(&gGeneration) == gen && luaCallbackPush(&gCallback)) {
-            lua_pushstring(gCallback.L, kindCopy ? kindCopy : "");
-            lua_pushinteger(gCallback.L, (lua_Integer)wid);
-            lua_pushinteger(gCallback.L, (lua_Integer)pid);
-            lua_pushstring(gCallback.L, nameCopy ? nameCopy : "");
-            luaCallbackCall(&gCallback, 4);
+    MainWork *w = calloc(1, sizeof(MainWork));
+    if (!w) return;
+    w->kind = MAIN_EVENT;
+    w->gen = gen;
+    w->wid = wid;
+    w->pid = pid;
+    if (kind) strlcpy(w->eventKind, kind, sizeof(w->eventKind));
+    if (appName) strlcpy(w->appName, appName, sizeof(w->appName));
+    pushMainWork(w);
+}
+
+static void scheduleDelayed(double seconds, uint64_t gen, void (^block)(void)) {
+    if (!atomic_load(&gRunning) || !gTimerQueue) return;
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gTimerQueue);
+    if (!t) return;
+    void (^copied)(void) = Block_copy(block);
+    bool stored = false;
+    os_unfair_lock_lock(&gTimersLock);
+    if (atomic_load(&gRunning) && atomic_load(&gGeneration) == gen && gTimerCount < MAX_TIMERS) {
+        gTimers[gTimerCount++] = t;
+        stored = true;
+    }
+    os_unfair_lock_unlock(&gTimersLock);
+    if (!stored) {
+        Block_release(copied);
+        dispatch_release(t);
+        return;
+    }
+    dispatch_source_set_timer(
+        t,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
+        DISPATCH_TIME_FOREVER,
+        (uint64_t)(0.005 * NSEC_PER_SEC)
+    );
+    dispatch_source_set_event_handler(t, ^{
+        bool owned = false;
+        os_unfair_lock_lock(&gTimersLock);
+        for (int i = 0; i < gTimerCount; i++) {
+            if (gTimers[i] == t) {
+                gTimers[i] = gTimers[--gTimerCount];
+                owned = true;
+                break;
+            }
         }
-        free(kindCopy);
-        free(nameCopy);
+        os_unfair_lock_unlock(&gTimersLock);
+        if (owned) {
+            if (atomic_load(&gRunning) && atomic_load(&gGeneration) == gen) {
+                copied();
+            }
+            dispatch_source_cancel(t);
+            dispatch_release(t);
+        }
     });
-    CFRunLoopWakeUp(mainLoop);
+    dispatch_source_set_cancel_handler(t, ^{
+        Block_release(copied);
+    });
+    dispatch_resume(t);
+}
+
+static void cancelAllTimers(void) {
+    dispatch_source_t pending[MAX_TIMERS];
+    int count = 0;
+    os_unfair_lock_lock(&gTimersLock);
+    count = gTimerCount;
+    for (int i = 0; i < count; i++) pending[i] = gTimers[i];
+    gTimerCount = 0;
+    os_unfair_lock_unlock(&gTimersLock);
+
+    for (int i = 0; i < count; i++) {
+        dispatch_source_cancel(pending[i]);
+        dispatch_release(pending[i]);
+    }
+    if (gTimerQueue) {
+        dispatch_sync(gTimerQueue, ^{});
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -461,90 +659,79 @@ static bool classifyWindow(AXUIElementRef win, uint32_t wid, bool *outMin, bool 
 
 static void rescanPid(pid_t pid, bool emitInitial);
 static void axCallback(AXObserverRef obs, AXUIElementRef element, CFStringRef notification, void *refcon);
-static void attachApp(NSRunningApplication *app, bool scanWindows, bool emitInitial);
 
 // Registration/removal (AXObserverCreate / AddNotification / RemoveNotification)
 // does cross-process IPC, so it runs off-thread on the app's serial worker;
 // ONLY CFRunLoopAddSource / RemoveSource touches CFRunLoopGetMain() (<1us, no IPC)
 // so axCallback still fires synchronously on the main thread with 0 thread hops!
 static void attachWindowNotifs(pid_t pid, uint32_t wid, AXUIElementRef winEl) {
-    if (!winEl || !wid || pid <= 0) return;
-    dispatch_queue_t worker = NULL;
+    if (!winEl || !wid || pid <= 0 || !gObsQueue || !gWorkGroup) return;
     AXObserverRef obs = NULL;
     os_unfair_lock_lock(&gAppsLock);
     ObservedApp *a = findAppLocked(pid);
-    if (a && a->worker && a->observer) {
-        worker = a->worker;
-        dispatch_retain(worker);
+    if (a && a->observer) {
         obs = (AXObserverRef)CFRetain(a->observer);
     }
     os_unfair_lock_unlock(&gAppsLock);
-    if (!worker || !obs) {
-        if (worker) dispatch_release(worker);
-        if (obs) CFRelease(obs);
-        return;
-    }
+    if (!obs) return;
 
     CFRetain(winEl);
-    dispatch_async(worker, ^{
+    dispatch_group_async(gWorkGroup, gObsQueue, ^{
         if (atomic_load(&gRunning)) {
             void *rc = packRefcon(pid, wid);
-            AXObserverAddNotification(obs, winEl, kAXUIElementDestroyedNotification, rc);
-            AXObserverAddNotification(obs, winEl, kAXTitleChangedNotification, rc);
-            AXObserverAddNotification(obs, winEl, kAXWindowMiniaturizedNotification, rc);
-            AXObserverAddNotification(obs, winEl, kAXWindowDeminiaturizedNotification, rc);
+            AXObserverAddNotification(obs, winEl, gNotifDestroyed, rc);
+            AXObserverAddNotification(obs, winEl, gNotifTitleChanged, rc);
+            AXObserverAddNotification(obs, winEl, gNotifMinimized, rc);
+            AXObserverAddNotification(obs, winEl, gNotifDeminiaturized, rc);
         }
         CFRelease(obs);
         CFRelease(winEl);
     });
-    dispatch_release(worker);
 }
 
 static void detachWindowNotifs(pid_t pid, AXUIElementRef winEl) {
     if (!winEl) return;
-    dispatch_queue_t worker = NULL;
     AXObserverRef obs = NULL;
-    os_unfair_lock_lock(&gAppsLock);
-    ObservedApp *a = findAppLocked(pid);
-    if (a && a->worker && a->observer) {
-        worker = a->worker;
-        dispatch_retain(worker);
-        obs = (AXObserverRef)CFRetain(a->observer);
+    if (gObsQueue && gWorkGroup) {
+        os_unfair_lock_lock(&gAppsLock);
+        ObservedApp *a = findAppLocked(pid);
+        if (a && a->observer) {
+            obs = (AXObserverRef)CFRetain(a->observer);
+        }
+        os_unfair_lock_unlock(&gAppsLock);
     }
-    os_unfair_lock_unlock(&gAppsLock);
-    if (!worker || !obs) {
-        if (worker) dispatch_release(worker);
-        if (obs) CFRelease(obs);
+    if (!obs) {
         CFRelease(winEl);
         return;
     }
 
-    dispatch_async(worker, ^{
-        AXObserverRemoveNotification(obs, winEl, kAXUIElementDestroyedNotification);
-        AXObserverRemoveNotification(obs, winEl, kAXTitleChangedNotification);
-        AXObserverRemoveNotification(obs, winEl, kAXWindowMiniaturizedNotification);
-        AXObserverRemoveNotification(obs, winEl, kAXWindowDeminiaturizedNotification);
+    dispatch_group_async(gWorkGroup, gObsQueue, ^{
+        if (atomic_load(&gRunning)) {
+            AXObserverRemoveNotification(obs, winEl, gNotifDestroyed);
+            AXObserverRemoveNotification(obs, winEl, gNotifTitleChanged);
+            AXObserverRemoveNotification(obs, winEl, gNotifMinimized);
+            AXObserverRemoveNotification(obs, winEl, gNotifDeminiaturized);
+        }
         CFRelease(obs);
         CFRelease(winEl);
     });
-    dispatch_release(worker);
 }
 
 static void attachAppObserverWithRetry(pid_t pid, uint64_t gen, int attempt, bool emitInitial) {
-    dispatch_queue_t worker = NULL;
+    if (!gObsQueue || !gWorkGroup) return;
     bool already = false;
     os_unfair_lock_lock(&gAppsLock);
     ObservedApp *check = findAppLocked(pid);
-    if (!check || check->observer != NULL || !check->worker) {
+    if (!check || check->observer != NULL) {
         already = true;
-    } else {
-        worker = check->worker;
-        dispatch_retain(worker);
     }
     os_unfair_lock_unlock(&gAppsLock);
-    if (already || !worker) return;
+    if (already) return;
 
-    dispatch_async(worker, ^{
+    // Serialize all AXObserverCreate / AddNotification / RemoveNotification
+    // calls on one serial queue: HIServices' internal observer registry is not
+    // thread-safe across concurrent multi-thread AXObserver mutations.
+    dispatch_group_async(gWorkGroup, gObsQueue, ^{
         if (!atomic_load(&gRunning) || atomic_load(&gGeneration) != gen) return;
 
         AXObserverRef obs = NULL;
@@ -552,11 +739,9 @@ static void attachAppObserverWithRetry(pid_t pid, uint64_t gen, int attempt, boo
             if (attempt < 5) {
                 static const double kDelays[] = { 0.08, 0.20, 0.45, 0.90, 1.80 };
                 double delay = kDelays[attempt];
-                dispatch_after(
-                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
-                    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
-                    ^{ attachAppObserverWithRetry(pid, gen, attempt + 1, emitInitial); }
-                );
+                scheduleDelayed(delay, gen, ^{
+                    attachAppObserverWithRetry(pid, gen, attempt + 1, emitInitial);
+                });
             }
             return;
         }
@@ -565,12 +750,12 @@ static void attachAppObserverWithRetry(pid_t pid, uint64_t gen, int attempt, boo
         AXUIElementSetMessagingTimeout(appEl, 0.25);
         // Only lifecycle/focus/title notifications — NEVER Moved/Resized (events.so owns those).
         CFStringRef notifs[] = {
-            kAXWindowCreatedNotification,
-            kAXUIElementDestroyedNotification,
-            kAXFocusedWindowChangedNotification,
-            kAXWindowMiniaturizedNotification,
-            kAXWindowDeminiaturizedNotification,
-            kAXTitleChangedNotification,
+            gNotifCreated,
+            gNotifDestroyed,
+            gNotifFocused,
+            gNotifMinimized,
+            gNotifDeminiaturized,
+            gNotifTitleChanged,
         };
         void *appRC = packRefcon(pid, 0);
         for (size_t i = 0; i < sizeof(notifs) / sizeof(notifs[0]); i++) {
@@ -584,7 +769,9 @@ static void attachAppObserverWithRetry(pid_t pid, uint64_t gen, int attempt, boo
         os_unfair_lock_lock(&gAppsLock);
         ObservedApp *a = findAppLocked(pid);
         if (atomic_load(&gRunning) && atomic_load(&gGeneration) == gen && a && !a->observer) {
-            a->observer = obs;
+            // Retain for `a->observer`; this queue keeps its own retain until
+            // notification registration and main-runloop attach handoff complete.
+            a->observer = (AXObserverRef)CFRetain(obs);
             a->appElement = appEl;
             stored = true;
             for (int i = 0; i < a->widCount; i++) {
@@ -604,27 +791,26 @@ static void attachAppObserverWithRetry(pid_t pid, uint64_t gen, int attempt, boo
         }
 
         for (int i = 0; i < existingCount; i++) {
-            void *wrc = packRefcon(pid, existingWids[i]);
-            AXObserverAddNotification(obs, existingEls[i], kAXUIElementDestroyedNotification, wrc);
-            AXObserverAddNotification(obs, existingEls[i], kAXTitleChangedNotification, wrc);
-            AXObserverAddNotification(obs, existingEls[i], kAXWindowMiniaturizedNotification, wrc);
-            AXObserverAddNotification(obs, existingEls[i], kAXWindowDeminiaturizedNotification, wrc);
+            if (atomic_load(&gRunning) && atomic_load(&gGeneration) == gen) {
+                void *wrc = packRefcon(pid, existingWids[i]);
+                AXObserverAddNotification(obs, existingEls[i], gNotifDestroyed, wrc);
+                AXObserverAddNotification(obs, existingEls[i], gNotifTitleChanged, wrc);
+                AXObserverAddNotification(obs, existingEls[i], gNotifMinimized, wrc);
+                AXObserverAddNotification(obs, existingEls[i], gNotifDeminiaturized, wrc);
+            }
             CFRelease(existingEls[i]);
         }
 
         // Pure local runloop source attach (<1us, zero IPC): delivers axCallback
         // synchronously on CFRunLoopGetMain() in kCFRunLoopCommonModes!
-        CFRetain(obs);
-        runOnMain(^{
-            if (atomic_load(&gRunning) && atomic_load(&gGeneration) == gen) {
-                CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), kCFRunLoopCommonModes);
-            }
+        if (atomic_load(&gRunning) && atomic_load(&gGeneration) == gen) {
+            enqueueMainAttachObs(obs, gen); // takes ownership of our retain
+        } else {
             CFRelease(obs);
-        });
+        }
 
         if (attempt > 0) rescanPid(pid, emitInitial);
     });
-    dispatch_release(worker);
 }
 
 // ---------------------------------------------------------------------------
@@ -644,10 +830,13 @@ static void rescanPid(pid_t pid, bool emitInitial) {
         strlcpy(appName, a->appName, sizeof(appName));
     }
     os_unfair_lock_unlock(&gAppsLock);
-    if (!worker) return;
+    if (!worker || !gWorkGroup) {
+        if (worker) dispatch_release(worker);
+        return;
+    }
 
     char *nameCopy = strdup(appName);
-    dispatch_async(worker, ^{
+    dispatch_group_async(gWorkGroup, worker, ^{
         if (!atomic_load(&gRunning) || atomic_load(&gGeneration) != gen) {
             free(nameCopy);
             return;
@@ -803,7 +992,8 @@ static void rescanPid(pid_t pid, bool emitInitial) {
 // `onCurrentSpace` flags in a single SkyLight batch — keeping l_list() pure O(N).
 static void refreshAllSpacesAsync(void) {
     uint64_t gen = atomic_load(&gGeneration);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    if (!gWorkGroup) return;
+    dispatch_group_async(gWorkGroup, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         if (!atomic_load(&gRunning) || atomic_load(&gGeneration) != gen) return;
         uint64_t activeSpaces[32];
         int activeCount = copyActiveSpaceIDs(activeSpaces, 32);
@@ -910,10 +1100,13 @@ static void queryFocusedWindowForPid(pid_t pid, uint64_t gen) {
         strlcpy(appName, a->appName, sizeof(appName));
     }
     os_unfair_lock_unlock(&gAppsLock);
-    if (!worker) return;
+    if (!worker || !gWorkGroup) {
+        if (worker) dispatch_release(worker);
+        return;
+    }
 
     char *nameCopy = strdup(appName);
-    dispatch_async(worker, ^{
+    dispatch_group_async(gWorkGroup, worker, ^{
         if (!atomic_load(&gRunning) || atomic_load(&gGeneration) != gen
             || pid != atomic_load(&gActivePid)) {
             free(nameCopy);
@@ -1008,15 +1201,9 @@ static void axCallback(AXObserverRef obs, AXUIElementRef element, CFStringRef no
     if (CFEqual(notification, kAXWindowCreatedNotification)) {
         if (element && wid) {
             if (!tryRegisterNewWindow(pid, wid, element, appName, gen, true)) {
-                dispatch_after(
-                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
-                    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
-                    ^{
-                        if (atomic_load(&gRunning) && atomic_load(&gGeneration) == gen) {
-                            rescanPid(pid, false);
-                        }
-                    }
-                );
+                scheduleDelayed(0.05, gen, ^{
+                    rescanPid(pid, false);
+                });
             }
         }
     } else if (CFEqual(notification, kAXUIElementDestroyedNotification)) {
@@ -1109,27 +1296,18 @@ static void onSLWindowCreated(uint32_t event, void *data, size_t length, void *c
     if (tracked && hasObserver) {
         // Give synchronous main-thread kAXWindowCreatedNotification a brief
         // head start so we don't spawn a redundant AXWindows rescan.
-        dispatch_after(
-            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.025 * NSEC_PER_SEC)),
-            dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
-            ^{
-                if (!atomic_load(&gRunning) || atomic_load(&gGeneration) != gen) return;
-                bool stillMissing = false;
-                os_unfair_lock_lock(&gAppsLock);
-                ObservedApp *cur = findAppLocked(pid);
-                if (cur && findWidIndex(cur, wid) < 0) stillMissing = true;
-                os_unfair_lock_unlock(&gAppsLock);
-                if (stillMissing) rescanPid(pid, false);
-            }
-        );
+        scheduleDelayed(0.025, gen, ^{
+            bool stillMissing = false;
+            os_unfair_lock_lock(&gAppsLock);
+            ObservedApp *cur = findAppLocked(pid);
+            if (cur && findWidIndex(cur, wid) < 0) stillMissing = true;
+            os_unfair_lock_unlock(&gAppsLock);
+            if (stillMissing) rescanPid(pid, false);
+        });
     } else if (tracked) {
         rescanPid(pid, false);
     } else {
-        runOnMain(^{
-            if (!atomic_load(&gRunning) || atomic_load(&gGeneration) != gen) return;
-            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-            if (app) attachApp(app, true, false);
-        });
+        enqueueMainAttachPid(pid, gen);
     }
 }
 
@@ -1196,39 +1374,32 @@ static void detachApp(pid_t pid, bool emitDestroyed) {
     }
     free(removed);
 
-    if (obs || appEl) {
-        runOnMain(^{
-            if (obs) {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), kCFRunLoopCommonModes);
-                CFRelease(obs);
-            }
+    // Remove from main runloop immediately (we're on main thread), then
+    // serialize CFRelease behind any in-flight AXObserverAdd/Remove on gObsQueue.
+    if (obs) {
+        CFRunLoopRemoveSource(
+            CFRunLoopGetMain(),
+            AXObserverGetRunLoopSource(obs),
+            kCFRunLoopCommonModes
+        );
+    }
+    if (gObsQueue && (obs || appEl) && gWorkGroup) {
+        dispatch_group_async(gWorkGroup, gObsQueue, ^{
+            if (obs) CFRelease(obs);
             if (appEl) CFRelease(appEl);
         });
+    } else {
+        if (obs) CFRelease(obs);
+        if (appEl) CFRelease(appEl);
     }
     if (worker) dispatch_release(worker);
 }
 
 // ---------------------------------------------------------------------------
-// NSWorkspace observer
+// NSWorkspace notification handlers (block observers — no ObjC class in bundle)
 // ---------------------------------------------------------------------------
 
-@interface HyprspoonNativeWorkspaceObserver : NSObject
-@end
-
-@implementation HyprspoonNativeWorkspaceObserver
-
-- (void)appLaunched:(NSNotification *)note {
-    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-    if (app) attachApp(app, true, false);
-}
-
-- (void)appTerminated:(NSNotification *)note {
-    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-    if (app) detachApp(app.processIdentifier, true);
-}
-
-- (void)appActivated:(NSNotification *)note {
-    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+static void handleAppActivated(NSRunningApplication *app) {
     if (!app) return;
     pid_t pid = app.processIdentifier;
     atomic_store(&gActivePid, pid);
@@ -1260,8 +1431,7 @@ static void detachApp(pid_t pid, bool emitDestroyed) {
     queryFocusedWindowForPid(pid, gen);
 }
 
-- (void)appHidden:(NSNotification *)note {
-    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+static void handleAppHidden(NSRunningApplication *app) {
     if (!app) return;
     pid_t pid = app.processIdentifier;
     uint64_t gen = atomic_load(&gGeneration);
@@ -1285,8 +1455,7 @@ static void detachApp(pid_t pid, bool emitDestroyed) {
     for (int i = 0; i < n; i++) emitLuaEvent("hidden", wids[i], pid, appName, gen);
 }
 
-- (void)appUnhidden:(NSNotification *)note {
-    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+static void handleAppUnhidden(NSRunningApplication *app) {
     if (!app) return;
     pid_t pid = app.processIdentifier;
     uint64_t gen = atomic_load(&gGeneration);
@@ -1307,13 +1476,6 @@ static void detachApp(pid_t pid, bool emitDestroyed) {
     rescanPid(pid, true);
 }
 
-- (void)spaceChanged:(NSNotification *)note {
-    (void)note;
-    refreshAllSpacesAsync();
-}
-
-@end
-
 // ---------------------------------------------------------------------------
 // Lifecycle & Lua bindings
 // ---------------------------------------------------------------------------
@@ -1333,11 +1495,16 @@ static void stopObserver(void) {
         }
     }
 
-    if (gWsObserver) {
-        [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:gWsObserver];
-        [gWsObserver release];
-        gWsObserver = nil;
+    NSNotificationCenter *nc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    for (int i = 0; i < WS_TOKEN_COUNT; i++) {
+        if (gWsTokens[i]) {
+            [nc removeObserver:gWsTokens[i]];
+            [gWsTokens[i] release];
+            gWsTokens[i] = nil;
+        }
     }
+
+    cancelAllTimers();
 
     ObservedApp *toFree[MAX_APPS];
     int n = 0;
@@ -1346,6 +1513,24 @@ static void stopObserver(void) {
     memcpy(toFree, gApps, sizeof(ObservedApp *) * (size_t)n);
     gAppCount = 0;
     os_unfair_lock_unlock(&gAppsLock);
+
+    // Wait for every background AXObserver/rescan/space block to finish before
+    // detaching and releasing any AXObserverRef or unloading the bundle.
+    if (gWorkGroup) {
+        dispatch_group_wait(gWorkGroup, DISPATCH_TIME_FOREVER);
+    }
+
+    CFRunLoopSourceRef src = NULL;
+    os_unfair_lock_lock(&gMainLock);
+    src = gMainSource;
+    gMainSource = NULL;
+    os_unfair_lock_unlock(&gMainLock);
+    if (src) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+        CFRunLoopSourceInvalidate(src);
+        CFRelease(src);
+    }
+    drainMainWork(false);
 
     for (int i = 0; i < n; i++) {
         if (toFree[i]->observer) {
@@ -1370,6 +1555,19 @@ static int l_start(lua_State *L) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
     stopObserver();
     ensureSkyLight();
+
+    if (!gWorkGroup) gWorkGroup = dispatch_group_create();
+    if (!gTimerQueue) gTimerQueue = dispatch_queue_create("hyprspoon.obs.timers", DISPATCH_QUEUE_SERIAL);
+    if (!gObsQueue) gObsQueue = dispatch_queue_create("hyprspoon.obs.ax", DISPATCH_QUEUE_SERIAL);
+    initNotifStrings();
+
+    CFRunLoopSourceContext ctx = { 0 };
+    ctx.perform = mainSourcePerform;
+    CFRunLoopSourceRef src = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &ctx);
+    os_unfair_lock_lock(&gMainLock);
+    gMainSource = src;
+    os_unfair_lock_unlock(&gMainLock);
+    if (src) CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
 
     gIgnoredCount = 0;
     if (lua_istable(L, 2)) {
@@ -1399,14 +1597,28 @@ static int l_start(lua_State *L) {
         ) == kCGErrorSuccess;
     }
 
-    gWsObserver = [[HyprspoonNativeWorkspaceObserver alloc] init];
     NSNotificationCenter *nc = [[NSWorkspace sharedWorkspace] notificationCenter];
-    [nc addObserver:gWsObserver selector:@selector(appLaunched:) name:NSWorkspaceDidLaunchApplicationNotification object:nil];
-    [nc addObserver:gWsObserver selector:@selector(appTerminated:) name:NSWorkspaceDidTerminateApplicationNotification object:nil];
-    [nc addObserver:gWsObserver selector:@selector(appActivated:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
-    [nc addObserver:gWsObserver selector:@selector(appHidden:) name:NSWorkspaceDidHideApplicationNotification object:nil];
-    [nc addObserver:gWsObserver selector:@selector(appUnhidden:) name:NSWorkspaceDidUnhideApplicationNotification object:nil];
-    [nc addObserver:gWsObserver selector:@selector(spaceChanged:) name:NSWorkspaceActiveSpaceDidChangeNotification object:nil];
+    gWsTokens[0] = [[nc addObserverForName:NSWorkspaceDidLaunchApplicationNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+        if (app) attachApp(app, true, false);
+    }] retain];
+    gWsTokens[1] = [[nc addObserverForName:NSWorkspaceDidTerminateApplicationNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+        if (app) detachApp(app.processIdentifier, true);
+    }] retain];
+    gWsTokens[2] = [[nc addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        handleAppActivated(note.userInfo[NSWorkspaceApplicationKey]);
+    }] retain];
+    gWsTokens[3] = [[nc addObserverForName:NSWorkspaceDidHideApplicationNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        handleAppHidden(note.userInfo[NSWorkspaceApplicationKey]);
+    }] retain];
+    gWsTokens[4] = [[nc addObserverForName:NSWorkspaceDidUnhideApplicationNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        handleAppUnhidden(note.userInfo[NSWorkspaceApplicationKey]);
+    }] retain];
+    gWsTokens[5] = [[nc addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        (void)note;
+        refreshAllSpacesAsync();
+    }] retain];
 
     // Attach the frontmost app first so its focused window & border appear
     // immediately after a reload before background apps finish scanning.
@@ -1464,23 +1676,21 @@ static int l_rescan(lua_State *L) {
     return 0;
 }
 
-static int l_running(lua_State *L) {
-    lua_pushboolean(L, atomic_load(&gRunning));
-    return 1;
-}
-
 static const luaL_Reg funcs[] = {
     { "start", l_start },
     { "stop", l_stop },
     { "list", l_list },
     { "rescan", l_rescan },
-    { "running", l_running },
     { NULL, NULL },
 };
 
 static int l_gc(lua_State *L) {
     (void)L;
     stopObserver();
+    releaseNotifStrings();
+    if (gTimerQueue) { dispatch_release(gTimerQueue); gTimerQueue = NULL; }
+    if (gObsQueue) { dispatch_release(gObsQueue); gObsQueue = NULL; }
+    if (gWorkGroup) { dispatch_release(gWorkGroup); gWorkGroup = NULL; }
     return 0;
 }
 

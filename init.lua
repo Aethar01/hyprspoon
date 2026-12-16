@@ -96,7 +96,7 @@ local Border = require("hyprspoon.border")
 local Slide = require("hyprspoon.slide")
 local Overview = require("hyprspoon.overview")
 local Hooks = require("hyprspoon.hooks")
-local Group = require("hyprspoon.group")
+require("hyprspoon.group")
 local Groupbar = require("hyprspoon.groupbar")
 local Scroll = require("hyprspoon.scroll")
 local Tracker = require("hyprspoon.tracker")
@@ -108,7 +108,7 @@ local Observer = require("hyprspoon.observer")
 -- handed straight to hs.hotkey.bind; start and stop are Spoon methods.
 local M = {
     name = "hyprspoon",
-    version = "0.6.2",
+    version = "0.7.0",
     author = "Aethar",
     homepage = "https://github.com/Aethar01/hyprspoon",
     license = "MIT - https://opensource.org/licenses/MIT",
@@ -983,15 +983,20 @@ function M:start(opts)
         -- A hybrid-hidden app completing its async app:unhide() during a
         -- workspace switch: snap-tile immediately beneath the slide overlay
         -- without waiting for BSP_RETILE_DELAY or starting a second Slide.retile.
-        if not inFilter and win and event == hs.window.filter.windowVisible
-           and Spaces.consumeUnhiding and Spaces.consumeUnhiding(win) then
+        if not inFilter and win
+           and (event == hs.window.filter.windowVisible or event == hs.window.filter.windowAllowed)
+           and Spaces.consumeUnhiding then
             local prev = S.instantLayout
             S.instantLayout = true
-            Layout.tileNow(true)
+            local consumed = Spaces.consumeUnhiding(win)
+            if consumed then
+                Layout.tileNow(true)
+                S.instantLayout = prev
+                Layout.scheduleRecheck()
+                if S.overviewOpen and Overview.refresh then Overview.refresh() end
+                return
+            end
             S.instantLayout = prev
-            Layout.scheduleRecheck()
-            if S.overviewOpen and Overview.refresh then Overview.refresh() end
-            return
         end
         if created and id and not S.applied[id] and Layout.markNewWindow then
             Layout.markNewWindow(id)

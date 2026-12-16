@@ -46,14 +46,14 @@ function M.mode(key)
     return nil
 end
 
-function M.ratioFor(key)
+local function ratioFor(key)
     local r = (key and ratios[key]) or opt("ratio")
     local minR = (S.cfg and S.cfg.tiling and S.cfg.tiling.minRatio) or 0.15
     local maxR = (S.cfg and S.cfg.tiling and S.cfg.tiling.maxRatio) or 0.85
     return math.max(minR, math.min(maxR, r))
 end
 
-function M.countFor(key)
+local function countFor(key)
     local c = math.floor((key and counts[key]) or opt("count"))
     return math.max(1, c)
 end
@@ -109,7 +109,7 @@ end
 function M.signature(key)
     local mode = M.mode(key)
     if mode == "master" then
-        return string.format("|master %.3f,%d,%s", M.ratioFor(key), M.countFor(key), tostring(opt("side")))
+        return string.format("|master %.3f,%d,%s", ratioFor(key), countFor(key), tostring(opt("side")))
     elseif mode == "monocle" then
         return "|monocle"
     end
@@ -122,7 +122,7 @@ function M.arrange(key, tree, area, screen, byID, full)
     local leaves = Tree.leaves(tree)
     if #leaves == 0 then return true end
     local gap = (S.cfg and S.cfg.tiling and S.cfg.tiling.innerGap) or 0
-    local rects = M.rects(mode, #leaves, area, gap, M.ratioFor(key), M.countFor(key), opt("side"))
+    local rects = M.rects(mode, #leaves, area, gap, ratioFor(key), countFor(key), opt("side"))
 
     local function toRect(r)
         if hs and hs.geometry and hs.geometry.rect then
@@ -178,7 +178,7 @@ function M.resize(key, xPct)
     local delta = (opt("side") == "right" and -xPct or xPct) / 100
     local minR = (S.cfg and S.cfg.tiling and S.cfg.tiling.minRatio) or 0.15
     local maxR = (S.cfg and S.cfg.tiling and S.cfg.tiling.maxRatio) or 0.85
-    ratios[key] = math.max(minR, math.min(maxR, M.ratioFor(key) + delta))
+    ratios[key] = math.max(minR, math.min(maxR, ratioFor(key) + delta))
     Layout.tileNow(false, Tree.keyUUID(key))
     return true
 end

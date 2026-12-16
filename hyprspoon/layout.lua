@@ -813,8 +813,22 @@ end
 -- the pass over; false to apply it as usual.
 local function captureRetile(key, screen, byID, animates, makePlan, apply)
     local before = captureTiled[key]
-    captureTiled[key] = {}
-    for id in pairs(byID) do captureTiled[key][id] = true end
+    local nextTiled = {}
+    for id in pairs(byID) do nextTiled[id] = true end
+    -- Preserve already-tiled IDs still kept in this workspace's tree (e.g.
+    -- waiting on async hybrid unhide or set handoff) or remembered in slots
+    -- while off-Space, so they don't replay the pop-in animation on return.
+    if before and S.trees[key] then
+        for id in pairs(Tree.collectIDs(S.trees[key])) do
+            if before[id] then nextTiled[id] = true end
+        end
+    end
+    if before and S.slots then
+        for id, s in pairs(S.slots) do
+            if s.key == key and before[id] then nextTiled[id] = true end
+        end
+    end
+    captureTiled[key] = nextTiled
     -- Any pass supersedes the ones still waiting for their pictures.
     local serial = (retileSerial[key] or 0) + 1
     retileSerial[key] = serial
@@ -851,7 +865,9 @@ local function captureRetile(key, screen, byID, animates, makePlan, apply)
                 if overlapsRect(f, sf) then
                     -- After a reload nothing counts as new; a brand-new window
                     -- (`snapNew[id]`) still pops in cleanly even on an empty workspace.
-                    local new = (before ~= nil and not before[p.id]) or snapNew[p.id] == true
+                    -- A window completing a hybrid workspace-switch unhide is never new.
+                    local unhiding = Spaces.isUnhiding and Spaces.isUnhiding(p.id)
+                    local new = not unhiding and ((before ~= nil and not before[p.id]) or snapNew[p.id] == true)
                     if new or not framesMatch(f, to) then moved = true end
                     tiles[#tiles + 1] = {
                         wid = p.id,

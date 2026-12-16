@@ -44,7 +44,6 @@ typedef struct {
     uint32_t wid;
     CGRect frame; // global screen coordinates
     bool floating;
-    bool focused;
     char app[64];
     char title[128];
 } OvWinSpec;
@@ -124,7 +123,6 @@ typedef struct {
 typedef struct {
     int n;
     double panX;
-    CALayer *rowLayer;
     CALayer *shadowLayer;
     CALayer *wallpaperClip;
     CALayer *wsBorderLayer;
@@ -181,10 +179,7 @@ static OvDisplayView ovDisplays[MAX_OVERVIEW_DISPLAYS];
 static int ovDisplayCount = 0;
 static bool ovOpen = false;
 static double ovZoom = 0.5;
-static double ovGap = 24;
-static double ovRadius = 12;
 static bool ovShadow = true;
-static bool ovShowLabels = true;
 static CGFloat ovActiveColor[4] = { 0.42, 0.60, 0.73, 1.0 };
 static CGFloat ovInactiveColor[4] = { 0.35, 0.35, 0.35, 0.67 };
 static CGFloat ovDropColor[4] = { 0.35, 0.60, 1.0, 1.0 };
@@ -194,7 +189,6 @@ static dispatch_source_t ovCloseTimer = NULL;
 static unsigned ovClosingGen = 0;
 
 static NSString *kScaleKey = nil;
-static NSString *kPosKey = nil;
 static NSString *kPosXKey = nil;
 static NSString *kPosYKey = nil;
 static NSString *kOpacityKey = nil;
@@ -367,7 +361,6 @@ static CGColorRef makeRGBA(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
 static void ensureKeysAndFonts(void) {
     if (!kScaleKey) {
         kScaleKey = [[NSString alloc] initWithUTF8String:"transform.scale"];
-        kPosKey = [[NSString alloc] initWithUTF8String:"position"];
         kPosXKey = [[NSString alloc] initWithUTF8String:"position.x"];
         kPosYKey = [[NSString alloc] initWithUTF8String:"position.y"];
         kOpacityKey = [[NSString alloc] initWithUTF8String:"opacity"];
@@ -792,7 +785,6 @@ static void buildDisplay(int idx, const OvOpenSpec *spec) {
         row.frame = CGRectMake(0, wi * rowStep, fw, fh);
         row.masksToBounds = NO;
         [rows addSublayer:row];
-        wv->rowLayer = row;
 
         // Workspace shadow behind the surface.
         CALayer *shadowL = [CALayer layer];
@@ -1309,7 +1301,6 @@ int l_overviewOpen(lua_State *L) {
                             w->frame = slideReadRect(L, -1);
                             lua_pop(L, 1);
                             w->floating = readBoolField(L, -1, "floating", false);
-                            w->focused = readBoolField(L, -1, "focused", false);
                             readStringField(L, -1, "app", w->app, sizeof(w->app));
                             readStringField(L, -1, "title", w->title, sizeof(w->title));
                             if (w->wid && slideValidRect(w->frame)) ws->winCount++;
@@ -1342,10 +1333,7 @@ int l_overviewOpen(lua_State *L) {
             dispatch_source_set_timer(ovCloseTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
         }
         ovZoom = spec->zoom;
-        ovGap = spec->gap;
-        ovRadius = spec->radius;
         ovShadow = spec->shadow;
-        ovShowLabels = spec->showLabels;
         memcpy(ovActiveColor, spec->active, sizeof(ovActiveColor));
         memcpy(ovInactiveColor, spec->inactive, sizeof(ovInactiveColor));
         memcpy(ovDropColor, spec->dropColor, sizeof(ovDropColor));

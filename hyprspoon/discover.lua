@@ -766,7 +766,6 @@ function M.observe()
 end
 
 M.handoff = handoff
-M.nativeWindows = nativeWindows
 M.start = start
 M.stop = stop
 M.layoutChecks = layoutChecks

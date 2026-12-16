@@ -566,18 +566,6 @@ static int l_tabSnapshot(lua_State *L) {
     return 0;
 }
 
-// Compatibility for older callers; discovery uses the shared async query.
-static int l_tabState(lua_State *L) {
-    int64_t pid = luaL_checkinteger(L, 1);
-    CFMutableDictionaryRef all = snapshot();
-    if (!all) { lua_pushnil(L); return 1; }
-    CFNumberRef key = CFNumberCreate(NULL, kCFNumberSInt64Type, &pid);
-    pushDictionary(L, CFDictionaryGetValue(all, key));
-    CFRelease(key);
-    CFRelease(all);
-    return 1;
-}
-
 // Native window tab bars are direct window children. Document tab strips
 // and nested NSTabViews must not trigger remote-token repair scans.
 static AXUIElementRef tabGroup(AXUIElementRef win) {
@@ -716,7 +704,6 @@ void tabsRegister(lua_State *L) {
     openListConnection();
     lua_pushcfunction(L, l_tabShow); lua_setfield(L, -2, "tabShow");
     lua_pushcfunction(L, l_tabSnapshot); lua_setfield(L, -2, "tabSnapshot");
-    lua_pushcfunction(L, l_tabState); lua_setfield(L, -2, "tabState");
     lua_pushcfunction(L, l_tabWindows); lua_setfield(L, -2, "tabWindows");
     lua_pushcfunction(L, l_tabButtons); lua_setfield(L, -2, "tabButtons");
 }

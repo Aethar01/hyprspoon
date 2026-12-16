@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.7.0 (2026-12-16)
+
+Rebuild the native modules (`make -C hyprspoon/native`) after updating: this
+release adds `observer.so`, extends `slide.so` with the niri-style overview and
+per-monitor caches, and hardens reload teardown across the native modules.
+
+- **Niri-style workspace overview (`overview`)**: zoomed-out vertical workspace
+  stack with scrolling columns, blurred wallpaper backdrop, live captures,
+  keyboard/scroll/drag-and-drop navigation, scratchpad shelf/stack support, and
+  optional vertical trackpad swipe toggle.
+- **Native window observer (`experimental.nativeObserver`, `observer.so`)**:
+  replaces `hs.window.filter` with a C/ObjC observer using serialized
+  `AXObserver` registration, synchronous main-runloop delivery, SkyLight
+  window create/destroy events, and safe heap-string/dispatch-group reload
+  teardown.
+- **Profiles, fuzzy switcher, hybrid hiding, and master/monocle layouts**:
+  added monitor topology `profiles` (`activeProfile`/`applyProfile`),
+  zero-zoom fuzzy window switcher (`toggleSwitcher`/`switcherMove` with
+  `Cmd+J/K`), `hideStrategy = "hybrid"` app hiding, and `master`/`monocle`
+  layouts.
+- **Borders, slides, and live reload**: vector borders render continuously
+  across workspace slides, swipes, scratchpads, drags, retiles, and overview;
+  per-monitor slide and wallpaper caches; live reload persists `focusHistory`
+  and previous workspace without border blink and exposes `isBusy()`.
+- **Scrolling & reliability fixes**: keep fullscreen scrolling columns on the
+  strip, clamp trailing empty space, prevent window pop-in animations from
+  replaying when switching back to a scrolling workspace, and remove dead code
+  and internal-only exports across Lua and native modules.
+
 ## 0.6.3 (2026-11-23)
 
 Rebuild the native modules (`make -C hyprspoon/native`) after updating: all

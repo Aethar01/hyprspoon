@@ -681,4 +681,101 @@ runIsolated(function()
         "columns reflect reordered windows")
 end)
 
+-- 15. captureRetile preserves tiled IDs still in S.trees[key] across partial
+--     passes (hybrid unhide / Space switch) so returning windows do not replay
+--     the pop-in (appear) animation.
+runIsolated(function()
+    clearHyprspoon()
+    local noop = function() end
+    local retileCalls = {}
+    local unhiding = {}
+    hs = {
+        settings = { get = function() return nil end, set = noop },
+        timer = {
+            secondsSinceEpoch = function() return 100 end,
+            doAfter = function() return { stop = noop } end,
+            delayed = { new = function() return { start = noop, stop = noop } end },
+        },
+        screen = { allScreens = function() return {} end },
+        mouse = { getButtons = function() return {} end },
+        geometry = { rect = function(x, y, w, h) return { x = x, y = y, w = w, h = h } end },
+    }
+    local S = require("hyprspoon.state")
+    S.cfg = {
+        tiling = { outerGap = 0, innerGap = 5, minRatio = 0.2, maxRatio = 0.8 },
+        experimental = { captureRetile = true },
+    }
+    S.trees = { ws1 = { split = "vertical", ratio = 0.5, a = { windowID = 10 }, b = { windowID = 20 } } }
+    S.slots = {}
+    S.applied = {}
+    S.running = {}
+    package.loaded["hyprspoon.util"] = {
+        winByID = {}, pidByID = {}, focusHistory = {}, dlog = noop, native = noop,
+    }
+    package.loaded["hyprspoon.tree"] = {
+        collectIDs = function(t)
+            local out = {}
+            local function walk(n)
+                if not n then return end
+                if n.windowID then out[n.windowID] = true return end
+                walk(n.a) walk(n.b)
+            end
+            walk(t)
+            return out
+        end,
+    }
+    package.loaded["hyprspoon.float"] = { raiseFloating = noop }
+    package.loaded["hyprspoon.focus"] = { invalidateWindowCache = noop }
+    package.loaded["hyprspoon.discover"] = { layoutChecks = {}, cancelLayoutCheck = noop }
+    package.loaded["hyprspoon.drop"] = { highlight = noop }
+    package.loaded["hyprspoon.spaces"] = {
+        isUnhiding = function(id) return unhiding[id] == true end,
+    }
+    package.loaded["hyprspoon.border"] = { ringFor = function() return nil end }
+    package.loaded["hyprspoon.hooks"] = { fire = noop }
+    package.loaded["hyprspoon.groupbar"] = { update = noop, prepare = noop }
+    package.loaded["hyprspoon.tabs"] = {}
+    package.loaded["hyprspoon.restore"] = {}
+    package.loaded["hyprspoon.scroll"] = { enabled = function() return true end }
+    package.loaded["hyprspoon.master"] = { mode = function() return nil end }
+    package.loaded["hyprspoon.anim"] = { windowDuration = function() return 0.15 end }
+    package.loaded["hyprspoon.slide"] = {
+        bounds = function()
+            return {
+                [10] = { x = 0, y = 0, w = 500, h = 800 },
+                [20] = { x = 500, y = 0, w = 500, h = 800 },
+            }
+        end,
+        retile = function(_, tiles, cb)
+            retileCalls[#retileCalls + 1] = tiles
+            cb(true)
+            return true
+        end,
+    }
+
+    local Layout = require("hyprspoon.layout")
+    local screen = { frame = function() return { x = 0, y = 0, w = 1000, h = 800 } end }
+    local w10 = { id = function() return 10 end, frame = function() return { x = 0, y = 0, w = 500, h = 800 } end }
+    local w20 = { id = function() return 20 end, frame = function() return { x = 500, y = 0, w = 500, h = 800 } end }
+    local plan = function()
+        return {
+            { id = 10, win = w10, to = { x = 0, y = 0, w = 500, h = 800 } },
+            { id = 20, win = w20, to = { x = 500, y = 0, w = 500, h = 800 } },
+        }
+    end
+
+    -- Initial layout records both windows as already tiled on ws1.
+    Layout.captureRetile("ws1", screen, { [10] = w10, [20] = w20 }, false, plan, noop)
+    -- Partial pass while switching back (w10 arrived before w20 finished unhiding):
+    -- w20 is still in S.trees.ws1 so it must stay remembered in captureTiled.
+    Layout.captureRetile("ws1", screen, { [10] = w10 }, false, function()
+        return { { id = 10, win = w10, to = { x = 0, y = 0, w = 500, h = 800 } } }
+    end, noop)
+    -- Next pass with both windows already at their tiles: neither is new, so no
+    -- pop-in retile should start.
+    local started = Layout.captureRetile("ws1", screen, { [10] = w10, [20] = w20 }, true, plan, noop)
+    assert(started == false and #retileCalls == 0,
+        "returning window kept in tree must not replay pop-in animation")
+end)
+
 print("Cleanup regression tests passed")

@@ -355,7 +355,6 @@ M.noteFocus = noteFocus
 M.goneBefore = goneBefore
 M.focus = focus
 M.request = request
-M.covered = covered
 M.isEcho = isEcho
 M.currentWindow = currentWindow
 M.invalidateWindowCache = invalidateWindowCache

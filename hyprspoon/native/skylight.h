@@ -38,7 +38,6 @@ enum {
     SL_EVENT_WINDOW_HIDE = 816,
     SL_EVENT_WINDOW_CREATE = 1325,
     SL_EVENT_WINDOW_DESTROY = 1326,
-    SL_EVENT_SPACE_CHANGE = 1401,
 };
 
 // A one-element CFArray of a window id, as SkyLight's list calls take.
