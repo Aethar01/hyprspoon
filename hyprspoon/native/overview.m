@@ -1724,9 +1724,17 @@ int l_overviewClose(lua_State *L) {
                     wv->wsBorderLayer.opacity = 0.0f;
                     [wv->wsBorderLayer addAnimation:slideAnimate(m, kOpacityKey, @1.0, @0.0, 0) forKey:kOpacityKey];
                 }
+                // Keep window rings visible throughout zoom-in; settle their
+                // stroke back to 1:1 width (3pt) on the target workspace so the
+                // hand-off to border.m's live rings underneath is seamless.
                 for (int k = 0; k < wv->winCount; k++) {
-                    if (wv->wins[k].ring) {
-                        wv->wins[k].ring.opacity = 0.0f;
+                    OvWinView *win = &wv->wins[k];
+                    if (win->ring && win->ring.opacity > 0.0f) {
+                        CGFloat rw = 3.0;
+                        win->ring.frame = CGRectInset(
+                            CGRectMake(0, 0, win->localFrame.size.width, win->localFrame.size.height), -rw, -rw);
+                        win->ring.cornerRadius = win->radius + rw;
+                        win->ring.borderWidth = rw;
                     }
                 }
                 if (wi == targetWs) {

@@ -2043,11 +2043,13 @@ function M.toggle()
     end
 
     S.overviewOpen = true
-    suspendBorders(true)
 
     local mod = nativeOverview()
     if mod and mod.overviewOpen(buildNativeOpenSpec(model, true)) then
         usingNative = true
+        -- Suspend real borders AFTER the level-102 overview overlay is up
+        -- (avoiding a ~40 ms border-less flash during capture before zoom-out).
+        suspendBorders(true)
         -- Overview's native capture also stored each showing workspace into
         -- slide.m's pictures[] cache: tell Slide so leaving via overview keeps
         -- slide-in pictures warm for later workspace switches.
@@ -2069,6 +2071,7 @@ function M.toggle()
         end
     else
         usingNative = false
+        suspendBorders(true)
         renderNiriCanvas(model)
     end
 
