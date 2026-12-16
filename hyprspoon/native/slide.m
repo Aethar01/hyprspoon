@@ -322,11 +322,11 @@ static void dropPicture(Shot *p) {
 
 // Takes ownership of `image` (caller transfers +1 ref). Replaces any existing
 // picture for `(monitor, key)`, else uses a free slot or evicts the oldest.
-static void storePictureOwned(const char *monitor, int key, CGImageRef image, CGRect bounds, CGRect display,
-                              const uint32_t *wids, const CGRect *winRects, int winCount) {
+static Shot *storePictureOwned(const char *monitor, int key, CGImageRef image, CGRect bounds, CGRect display,
+                               const uint32_t *wids, const CGRect *winRects, int winCount) {
     if (!key || !image || !validRect(bounds)) {
         if (image) CGImageRelease(image);
-        return;
+        return NULL;
     }
     int slot = -1, oldest = 0;
     for (int i = 0; i < MAX_PICTURES; i++) {
@@ -353,6 +353,7 @@ static void storePictureOwned(const char *monitor, int key, CGImageRef image, CG
         pictures[slot].wids[k] = wids[k];
         pictures[slot].winRects[k] = rel ? CGRectOffset(winRects[k], -display.origin.x, -display.origin.y) : winRects[k];
     }
+    return &pictures[slot];
 }
 
 void slidePictureStore(const char *monitor, int key, CGImageRef image, CGRect bounds, CGRect display,
@@ -951,6 +952,9 @@ static SlideSlot *slotForMonitor(const char *monitor) {
 
 // A layer showing `p` where it was on screen, relative to `frame`, moved
 // by `offset`. Display-relative shots are anchored to `display.origin`.
+// Also attaches vector CoreAnimation border rings for each window captured
+// with ring metadata so borders stay crisp throughout workspace/swipe/scratchpad
+// slides without polluting `p->image` (which overview reuses as thumbnails).
 static CALayer *pictureLayer(Shot *p, CGRect frame, CGRect display, CGPoint offset) {
     CALayer *layer = [CALayer layer];
     layer.contents = (id)p->image;
@@ -962,6 +966,24 @@ static CALayer *pictureLayer(Shot *p, CGRect frame, CGRect display, CGPoint offs
     if (p->fallback) {
         layer.contentsGravity = kCAGravityResizeAspectFill;
         layer.masksToBounds = YES;
+    } else if (p->winCount > 0) {
+        CGColorSpaceRef space = NULL;
+        for (int k = 0; k < p->winCount; k++) {
+            const ShotRing *r = &p->rings[k];
+            if (!r->hasRing || r->width <= 0 || r->color[3] <= 0.001) continue;
+            if (!space) space = CGColorSpaceCreateDeviceRGB();
+            CGRect localWin = CGRectOffset(p->winRects[k], -p->bounds.origin.x, -p->bounds.origin.y);
+            CALayer *ring = [CALayer layer];
+            ring.frame = CGRectInset(localWin, -r->width, -r->width);
+            CGColorRef color = CGColorCreate(space, r->color);
+            ring.borderColor = color;
+            CGColorRelease(color);
+            ring.borderWidth = r->width;
+            ring.cornerRadius = r->radius + r->width;
+            ring.cornerCurve = kCACornerCurveContinuous;
+            [layer addSublayer:ring];
+        }
+        if (space) CGColorSpaceRelease(space);
     }
     return layer;
 }
@@ -1502,6 +1524,7 @@ static CALayer *ringLayer(const Tile *t) {
     CGColorRelease(color);
     ring.borderWidth = t->width;
     ring.cornerRadius = t->radius + t->width;
+    ring.cornerCurve = kCACornerCurveContinuous;
     return ring;
 }
 
@@ -2142,6 +2165,9 @@ static bool liftDrawn = false; // ordered in
 static unsigned liftShown = 0; // the drag whose picture is up; 0 for none
 static unsigned liftGoing = 0; // the drag whose picture is fading out
 static double liftScale = 0.95, liftOpacity = 0.8, liftDuration = 0.15, liftResolution = 1;
+static bool liftHasRing = false;
+static CGFloat liftRingColor[4] = { 0, 0, 0, 0 };
+static CGFloat liftRingWidth = 0, liftRingRadius = 0, liftRingPad = 0;
 
 // Takes the picture down once it has faded: a timer, for l_gc to cancel.
 static dispatch_source_t liftGone = NULL;
@@ -2160,28 +2186,31 @@ static void drainLiftEvents(void *unused) {
 }
 
 // Puts our window at `frame`, as placeWindow puts the overlay; a new shape
-// only when the size changes.
+// only when the size changes. Pads outward by `liftRingPad` on each side so
+// the active border ring drawn around the lifted window is never clipped.
 static void placeLift(CGRect frame) {
     if (liftResolution != liftPlacedScale) {
         SLSSetWindowResolution(liftCid, liftWid, liftResolution);
         liftPlacedScale = liftResolution;
     }
-    if (CGRectEqualToRect(frame, liftPlaced)) return;
-    if (!CGSizeEqualToSize(frame.size, liftPlaced.size)) {
-        CGRect shape = { CGPointZero, frame.size };
+    CGRect padded = liftRingPad > 0 ? outset(frame, liftRingPad) : frame;
+    CGRect prevPadded = liftRingPad > 0 && validRect(liftPlaced) ? outset(liftPlaced, liftRingPad) : liftPlaced;
+    if (CGRectEqualToRect(padded, prevPadded) && CGRectEqualToRect(frame, liftPlaced)) return;
+    if (!CGSizeEqualToSize(padded.size, prevPadded.size)) {
+        CGRect shape = { CGPointZero, padded.size };
         CFTypeRef region = NULL;
         CGSNewRegionWithRect(&shape, &region);
         if (region) {
-            SLSSetWindowShape(liftCid, liftWid, frame.origin.x, frame.origin.y, region);
+            SLSSetWindowShape(liftCid, liftWid, padded.origin.x, padded.origin.y, region);
             CFRelease(region);
         }
     }
     CFTypeRef t = SLSTransactionCreate(liftCid);
     if (t) {
-        SLSTransactionMoveWindowWithGroup(t, liftWid, frame.origin);
+        SLSTransactionMoveWindowWithGroup(t, liftWid, padded.origin);
         CGAffineTransform transform = CGAffineTransformIdentity;
-        transform.tx = -frame.origin.x;
-        transform.ty = -frame.origin.y;
+        transform.tx = -padded.origin.x;
+        transform.ty = -padded.origin.y;
         SLSTransactionSetWindowTransform(t, liftWid, 0, 0, transform);
         SLSTransactionCommit(t, 0);
         CFRelease(t);
@@ -2254,19 +2283,36 @@ static void liftUp(unsigned serial, uint32_t target, CGRect frame, LiftClaim cla
     CGRect at = liftFrameOf(serial, frame);
     CGFloat kx = at.size.width / b.size.width, ky = at.size.height / b.size.height;
 
+    CGFloat pad = liftHasRing && liftRingWidth > 0 && liftRingColor[3] > 0.001 ? ceil(liftRingWidth) + 1.0 : 0.0;
+    liftRingPad = pad;
+    CGFloat rad = pad > 0 ? cornerRadius(target, liftRingRadius) : 0.0;
+
     liftGoing = 0;
     beginChanges();
     for (CALayer *layer in [[liftRoot.sublayers copy] autorelease]) {
         [layer removeAllAnimations];
         [layer removeFromSuperlayer];
     }
-    liftRoot.frame = (CGRect){ CGPointZero, at.size };
+    liftRoot.frame = CGRectMake(0, 0, at.size.width + 2.0 * pad, at.size.height + 2.0 * pad);
     CALayer *box = [CALayer layer];
     box.frame = liftRoot.bounds; // shrinks about its middle
     CALayer *picture = [CALayer layer];
-    picture.frame = CGRectMake(part.origin.x * kx, part.origin.y * ky, part.size.width * kx, part.size.height * ky);
+    picture.frame = CGRectMake(pad + part.origin.x * kx, pad + part.origin.y * ky, part.size.width * kx, part.size.height * ky);
     picture.contents = (id)image;
     [box addSublayer:picture];
+    if (pad > 0) {
+        CALayer *ring = [CALayer layer];
+        ring.frame = outset(CGRectMake(pad, pad, at.size.width, at.size.height), liftRingWidth);
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGColorRef color = CGColorCreate(space, liftRingColor);
+        CGColorSpaceRelease(space);
+        ring.borderColor = color;
+        CGColorRelease(color);
+        ring.borderWidth = liftRingWidth;
+        ring.cornerRadius = rad + liftRingWidth;
+        ring.cornerCurve = kCACornerCurveContinuous;
+        [box addSublayer:ring];
+    }
     [liftRoot addSublayer:box];
     commitChanges();
     CGImageRelease(image);
@@ -2367,11 +2413,12 @@ static void liftHome(CGRect to, Motion m) {
     NSNumber *opacity = @(drawn.opacity);
     CGRect from = liftPlaced;
     CGRect area = CGRectIntegral(CGRectUnion(from, to));
-    CGPoint a = CGPointMake(CGRectGetMidX(from) - area.origin.x, CGRectGetMidY(from) - area.origin.y);
-    CGPoint b = CGPointMake(CGRectGetMidX(to) - area.origin.x, CGRectGetMidY(to) - area.origin.y);
+    CGFloat pad = liftRingPad;
+    CGPoint a = CGPointMake(CGRectGetMidX(from) - area.origin.x + pad, CGRectGetMidY(from) - area.origin.y + pad);
+    CGPoint b = CGPointMake(CGRectGetMidX(to) - area.origin.x + pad, CGRectGetMidY(to) - area.origin.y + pad);
     beginChanges();
     [box removeAllAnimations];
-    liftRoot.frame = (CGRect){ CGPointZero, area.size };
+    liftRoot.frame = CGRectMake(0, 0, area.size.width + 2.0 * pad, area.size.height + 2.0 * pad);
     box.position = a;
     commitChanges();
     placeLift(area);
@@ -2453,10 +2500,11 @@ static void readStringField(lua_State *L, int index, const char *key, char *dst,
     lua_pop(L, 1);
 }
 
-// capture(key, {wid, ...} [, monitor [, fullFrame]]): one picture of the
-// windows on `monitor`, kept under `(monitor, key)` (replacing the last).
-// Waits for it (about 40ms): the caller is about to move them. True if there
-// was anything to take.
+// capture(key, {wid, ...} [, monitor [, fullFrame [, rings]]]): one picture of
+// the windows on `monitor`, kept under `(monitor, key)` (replacing the last).
+// Optional `rings` (`{ [wid] = { color = {r,g,b,a}, width =, radius = } }`)
+// attaches vector border rings rendered on the slide plane without modifying
+// the captured image pixels. Waits for it (about 40ms). True if taken.
 static int l_capture(lua_State *L) {
     int key = (int)luaL_checkinteger(L, 1);
     luaL_checktype(L, 2, LUA_TTABLE);
@@ -2465,7 +2513,44 @@ static int l_capture(lua_State *L) {
     CGRect display = lua_type(L, 4) == LUA_TTABLE ? readRect(L, 4) : CGRectZero;
     uint32_t list[128];
     int count = luaWindowIds(L, 2, list, 128);
+
+    // Read optional per-window ring specs before dispatching to `queue`.
+    uint32_t ringWids[MAX_SHOT_WINS];
+    ShotRing ringSpecs[MAX_SHOT_WINS];
+    int ringCount = 0;
+    if (lua_type(L, 5) == LUA_TTABLE) {
+        for (int i = 0; i < count && ringCount < MAX_SHOT_WINS; i++) {
+            lua_rawgeti(L, 5, (lua_Integer)list[i]);
+            if (lua_type(L, -1) == LUA_TTABLE) {
+                ShotRing sr;
+                memset(&sr, 0, sizeof(sr));
+                sr.hasRing = true;
+                double rw = numberField(L, -1, "width", 0);
+                double rr = numberField(L, -1, "radius", 0);
+                sr.width = isfinite(rw) ? fmax(0, rw) : 0;
+                sr.radius = isfinite(rr) ? fmax(0, rr) : 0;
+                if (lua_getfield(L, -1, "color") == LUA_TTABLE) {
+                    for (int c = 0; c < 4; c++) {
+                        lua_rawgeti(L, -1, c + 1);
+                        double cv = luaL_optnumber(L, -1, c == 3 ? 1 : 0);
+                        sr.color[c] = isfinite(cv) ? cv : (c == 3 ? 1 : 0);
+                        lua_pop(L, 1);
+                    }
+                }
+                lua_pop(L, 1);
+                if (sr.width > 0 && sr.color[3] > 0.001) {
+                    ringWids[ringCount] = list[i];
+                    ringSpecs[ringCount] = sr;
+                    ringCount++;
+                }
+            }
+            lua_pop(L, 1);
+        }
+    }
+
     uint32_t *wids = list; // blocks can't take arrays
+    uint32_t *rWids = ringWids;
+    ShotRing *rSpecs = ringSpecs;
     const char *monPtr = monBuf;
     __block bool took = false;
     dispatch_sync(queue, ^{
@@ -2480,7 +2565,18 @@ static int l_capture(lua_State *L) {
             &winCount, winIds, winRects, MAX_SHOT_WINS);
         if (!image) return;
         CGRect anchor = validRect(display) ? display : CGRectZero;
-        storePictureOwned(monPtr, key, image, bounds, anchor, winIds, winRects, winCount);
+        Shot *stored = storePictureOwned(monPtr, key, image, bounds, anchor, winIds, winRects, winCount);
+        if (stored && ringCount > 0) {
+            for (int k = 0; k < stored->winCount; k++) {
+                for (int r = 0; r < ringCount; r++) {
+                    if (rWids[r] == stored->wids[k]) {
+                        stored->rings[k] = rSpecs[r];
+                        stored->rings[k].radius = cornerRadius(stored->wids[k], rSpecs[r].radius);
+                        break;
+                    }
+                }
+            }
+        }
         took = true;
     });
     lua_pushboolean(L, took);
@@ -2837,22 +2933,51 @@ static int l_lifter(lua_State *L) {
         return 1;
     }
     double scale = 0.95, opacity = 0.8, duration = 0.15, resolution = 1;
+    bool hasRing = false;
+    CGFloat ringColor[4] = { 0, 0, 0, 0 };
+    CGFloat ringWidth = 0, ringRadius = 0;
     if (lua_type(L, 1) == LUA_TTABLE) {
         scale = numberField(L, 1, "scale", scale);
         opacity = numberField(L, 1, "opacity", opacity);
         duration = numberField(L, 1, "duration", duration);
         resolution = numberField(L, 1, "resolution", resolution);
+        lua_getfield(L, 1, "ring");
+        if (lua_type(L, -1) == LUA_TTABLE) {
+            double rw = numberField(L, -1, "width", 0);
+            double rr = numberField(L, -1, "radius", 0);
+            ringWidth = isfinite(rw) ? fmax(0, rw) : 0;
+            ringRadius = isfinite(rr) ? fmax(0, rr) : 0;
+            if (lua_getfield(L, -1, "color") == LUA_TTABLE) {
+                for (int c = 0; c < 4; c++) {
+                    lua_rawgeti(L, -1, c + 1);
+                    double cv = luaL_optnumber(L, -1, c == 3 ? 1 : 0);
+                    ringColor[c] = isfinite(cv) ? cv : (c == 3 ? 1 : 0);
+                    lua_pop(L, 1);
+                }
+            }
+            lua_pop(L, 1);
+            if (ringWidth > 0 && ringColor[3] > 0.001) hasRing = true;
+        }
+        lua_pop(L, 1);
     }
     scale = fmin(1, fmax(0.1, scale));
     opacity = fmin(1, fmax(0.05, opacity));
     duration = fmax(0, duration);
     resolution = fmax(1, resolution);
+    CGFloat rc0 = ringColor[0], rc1 = ringColor[1], rc2 = ringColor[2], rc3 = ringColor[3];
     // Before the drag's begin, on the same queue.
     dispatch_async(liftQueue, ^{
         liftScale = scale;
         liftOpacity = opacity;
         liftDuration = duration;
         liftResolution = resolution;
+        liftHasRing = hasRing;
+        liftRingColor[0] = rc0;
+        liftRingColor[1] = rc1;
+        liftRingColor[2] = rc2;
+        liftRingColor[3] = rc3;
+        liftRingWidth = ringWidth;
+        liftRingRadius = ringRadius;
     });
     lua_pushlightuserdata(L, (void *)&lifter);
     return 1;

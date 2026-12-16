@@ -211,6 +211,15 @@ function M.ringFor(win, coming)
     return { color = rgba(color), width = cfg.width or 0, radius = cfg.radius or 0 }
 end
 
+-- Active ring style for lifted drag previews (`mouse.dragEffect`), or nil when
+-- borders are disabled.
+function M.activeStyle()
+    if not native or suspended or not S.cfg.border then return nil end
+    local cfg = style()
+    if not cfg.active or not (cfg.width and cfg.width > 0) then return nil end
+    return { color = rgba(cfg.active), width = cfg.width, radius = cfg.radius or 0 }
+end
+
 -- Loads the native module with the configured style and rings the windows.
 function M.start()
     local group = S.cfg.group

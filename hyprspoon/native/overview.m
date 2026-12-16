@@ -619,11 +619,15 @@ static CALayer *makeWindowContentLayer(const char *monitor, uint32_t targetWid, 
 
 static void updateWsStyles(OvDisplayView *d, double zoom) {
     CGColorRef activeCol = makeColor(ovActiveColor);
+    CGColorRef inactiveCol = makeColor(ovInactiveColor);
     CGColorRef dropCol = makeColor(ovDropColor);
     CGColorRef subtleCol = makeRGBA(1.0, 1.0, 1.0, 0.16);
     CGColorRef pillBg = makeRGBA(0.08, 0.09, 0.11, 0.78);
     CGColorRef activePill = makeRGBA(ovActiveColor[0], ovActiveColor[1], ovActiveColor[2], 0.92);
     CGColorRef dropPill = makeRGBA(ovDropColor[0], ovDropColor[1], ovDropColor[2], 0.92);
+    bool showInactive = ovInactiveColor[3] > 0.001;
+    CGFloat activeW = 3.0 / zoom;
+    CGFloat inactiveW = 3.0;
 
     for (int wi = 0; wi < d->wsCount; wi++) {
         OvWsView *ws = &d->ws[wi];
@@ -640,7 +644,12 @@ static void updateWsStyles(OvDisplayView *d, double zoom) {
             OvWinView *wv = &ws->wins[k];
             bool lit = (wv->wid == d->hoveredWin) || (isActive && wv->wid == d->selectedWin);
             if (wv->ring) {
-                wv->ring.opacity = lit ? 1.0f : 0.0f;
+                CGFloat rw = lit ? activeW : inactiveW;
+                wv->ring.frame = CGRectInset(CGRectMake(0, 0, wv->localFrame.size.width, wv->localFrame.size.height), -rw, -rw);
+                wv->ring.cornerRadius = wv->radius + rw;
+                wv->ring.borderWidth = rw;
+                wv->ring.borderColor = lit ? activeCol : inactiveCol;
+                wv->ring.opacity = (lit || showInactive) ? 1.0f : 0.0f;
             }
             if (wv->container) {
                 wv->container.opacity = (d->dragWid && wv->wid == d->dragWid) ? 0.30f : 1.0f;
@@ -662,6 +671,7 @@ static void updateWsStyles(OvDisplayView *d, double zoom) {
     }
 
     CGColorRelease(activeCol);
+    CGColorRelease(inactiveCol);
     CGColorRelease(dropCol);
     CGColorRelease(subtleCol);
     CGColorRelease(pillBg);

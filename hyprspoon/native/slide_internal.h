@@ -21,6 +21,13 @@
 #define MONITOR_ID_MAX 64
 
 typedef struct {
+    bool hasRing;
+    CGFloat color[4];
+    CGFloat width;
+    CGFloat radius;
+} ShotRing;
+
+typedef struct {
     int key;
     char monitor[MONITOR_ID_MAX];
     CGImageRef image;
@@ -34,6 +41,7 @@ typedef struct {
     int winCount;
     uint32_t wids[MAX_SHOT_WINS];
     CGRect winRects[MAX_SHOT_WINS];
+    ShotRing rings[MAX_SHOT_WINS];
 } Shot;
 
 typedef struct {

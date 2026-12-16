@@ -104,10 +104,25 @@ end
 
 -- Takes workspace `n`'s windows `ids` on `screen` into its kept picture
 -- (key `key`, `n` by default); true if there was anything to take.
+-- Passes each window's current border ring spec (`Border.ringFor`) so
+-- workspace switches, swipes, and scratchpad slides keep crisp vector borders.
 local function take(n, ids, screen, key, geom)
     local uuid = screen:getUUID()
     local g = geom or screenGeometry(screen)
-    local took = #ids > 0 and native.capture(key or n, ids, uuid, g.fullFrame)
+    local rings = nil
+    local Border = package.loaded["hyprspoon.border"]
+    if #ids > 0 and Border and Border.ringFor then
+        rings = {}
+        for i = 1, #ids do
+            local id = ids[i]
+            local win = Util.winByID and Util.winByID[id]
+            if win then
+                local r = Border.ringFor(win)
+                if r then rings[id] = r end
+            end
+        end
+    end
+    local took = #ids > 0 and native.capture(key or n, ids, uuid, g.fullFrame, rings)
     if not key and uuid then
         local byMon = kept[uuid]
         if took then
@@ -356,11 +371,13 @@ function M.lifter()
         local mode = screen:currentMode()
         if mode and mode.scale and mode.scale > resolution then resolution = mode.scale end
     end
+    local Border = package.loaded["hyprspoon.border"]
     local lift = mod.lifter({
         scale = effect.scale,
         opacity = effect.opacity,
         duration = effect.duration,
         resolution = resolution,
+        ring = Border and Border.activeStyle and Border.activeStyle() or nil,
     })
     if not lift then return nil end
     return lift, effect.scale
