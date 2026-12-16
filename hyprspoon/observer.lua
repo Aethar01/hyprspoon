@@ -100,10 +100,31 @@ function M.new(ignoreApps, nativeOverride)
                 return w
             end
         end
+        -- Fast O(app windows) lookup (~0.4ms) instead of hs.window.get(wid) (~31ms full-system scan).
+        if pid and pid > 0 and hs and hs.application and hs.application.applicationForPID then
+            local okApp, app = pcall(hs.application.applicationForPID, pid)
+            if okApp and app and app.allWindows then
+                local okWins, wins = pcall(app.allWindows, app)
+                if okWins and wins then
+                    for i = 1, #wins do
+                        local w = wins[i]
+                        local okId, cid = pcall(w.id, w)
+                        if okId and cid == wid then
+                            winCache[wid] = w
+                            if Util.winByID then Util.winByID[wid] = w end
+                            if Util.pidByID then Util.pidByID[wid] = pid end
+                            return w
+                        end
+                    end
+                end
+            end
+        end
         if hs and hs.window and hs.window.get then
             local ok, w = pcall(hs.window.get, wid)
             if ok and w and w:id() == wid then
                 winCache[wid] = w
+                if Util.winByID then Util.winByID[wid] = w end
+                if pid and pid > 0 and Util.pidByID then Util.pidByID[wid] = pid end
                 return w
             end
         end

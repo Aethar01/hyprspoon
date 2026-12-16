@@ -284,7 +284,11 @@ static int findWidIndex(const ObservedApp *a, uint32_t wid) {
 static void emitLuaEvent(const char *kind, uint32_t wid, pid_t pid, const char *appName, uint64_t gen) {
     char *kindCopy = kind ? strdup(kind) : NULL;
     char *nameCopy = appName ? strdup(appName) : NULL;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    // Deliver on CFRunLoopGetMain() in kCFRunLoopCommonModes (not
+    // dispatch_get_main_queue()) so events never stall during nested Cocoa
+    // runloop modes like hs.osascript.applescript, menu tracking, or drags.
+    CFRunLoopRef mainLoop = CFRunLoopGetMain();
+    CFRunLoopPerformBlock(mainLoop, kCFRunLoopCommonModes, ^{
         if (atomic_load(&gRunning) && atomic_load(&gGeneration) == gen && luaCallbackPush(&gCallback)) {
             lua_pushstring(gCallback.L, kindCopy ? kindCopy : "");
             lua_pushinteger(gCallback.L, (lua_Integer)wid);
@@ -295,6 +299,7 @@ static void emitLuaEvent(const char *kind, uint32_t wid, pid_t pid, const char *
         free(kindCopy);
         free(nameCopy);
     });
+    CFRunLoopWakeUp(mainLoop);
 }
 
 // ---------------------------------------------------------------------------
@@ -383,14 +388,62 @@ static bool hasAXAttr(AXUIElementRef el, CFStringRef attr) {
     return false;
 }
 
+static char *dupCFString(CFTypeRef val) {
+    if (!val || CFGetTypeID(val) != CFStringGetTypeID()) return NULL;
+    CFStringRef s = (CFStringRef)val;
+    CFIndex maxLen = CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8) + 1;
+    char *out = malloc((size_t)maxLen);
+    if (out && !CFStringGetCString(s, out, maxLen, kCFStringEncodingUTF8)) {
+        free(out);
+        out = NULL;
+    }
+    return out;
+}
+
+static bool cfBoolOr(CFTypeRef val, bool fallback) {
+    if (!val || CFGetTypeID(val) != CFBooleanGetTypeID()) return fallback;
+    return CFBooleanGetValue((CFBooleanRef)val);
+}
+
 static bool classifyWindow(AXUIElementRef win, uint32_t wid, bool *outMin, bool *outFull) {
     int64_t level = 0;
     if (slWindowLevel(wid, &level) && level > 3) return false;
 
     AXUIElementSetMessagingTimeout(win, 0.25);
-    char *role = copyAXString(win, kAXRoleAttribute);
-    char *subrole = copyAXString(win, kAXSubroleAttribute);
-    char *title = copyAXString(win, kAXTitleAttribute);
+
+    // Fetch all 5 core attributes in a single AX IPC round-trip.
+    static CFArrayRef kCoreAttrs = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        CFStringRef attrs[5] = {
+            kAXRoleAttribute,
+            kAXSubroleAttribute,
+            kAXTitleAttribute,
+            kAXMinimizedAttribute,
+            CFSTR("AXFullScreen"),
+        };
+        kCoreAttrs = CFArrayCreate(kCFAllocatorDefault, (const void **)attrs, 5, &kCFTypeArrayCallBacks);
+    });
+
+    char *role = NULL, *subrole = NULL, *title = NULL;
+    bool min = false, full = false;
+    CFArrayRef values = NULL;
+    if (AXUIElementCopyMultipleAttributeValues(win, kCoreAttrs, 0, &values) == kAXErrorSuccess
+        && values && CFArrayGetCount(values) == 5) {
+        role = dupCFString(CFArrayGetValueAtIndex(values, 0));
+        subrole = dupCFString(CFArrayGetValueAtIndex(values, 1));
+        title = dupCFString(CFArrayGetValueAtIndex(values, 2));
+        min = cfBoolOr(CFArrayGetValueAtIndex(values, 3), false);
+        full = cfBoolOr(CFArrayGetValueAtIndex(values, 4), false);
+        CFRelease(values);
+    } else {
+        if (values) CFRelease(values);
+        role = copyAXString(win, kAXRoleAttribute);
+        subrole = copyAXString(win, kAXSubroleAttribute);
+        title = copyAXString(win, kAXTitleAttribute);
+        min = copyAXBool(win, kAXMinimizedAttribute, false);
+        full = copyAXBool(win, CFSTR("AXFullScreen"), false);
+    }
 
     bool ok = true;
     if (isPiPTitle(title)) {
@@ -412,8 +465,6 @@ static bool classifyWindow(AXUIElementRef win, uint32_t wid, bool *outMin, bool 
     free(title);
     if (!ok) return false;
 
-    bool min = copyAXBool(win, kAXMinimizedAttribute, false);
-    bool full = copyAXBool(win, CFSTR("AXFullScreen"), false);
     if (!min) {
         CGRect b = CGRectZero;
         if (slWindowBounds(wid, &b) && (b.size.width < 40.0 || b.size.height < 40.0)) {
@@ -594,8 +645,28 @@ static void rescanPid(pid_t pid, bool emitInitial) {
             return;
         }
 
+        // Snapshot already-tracked windows so rescanPid only runs AX
+        // classification + SkyLight space lookup on genuinely NEW windows.
+        uint32_t prevWids[MAX_WIDS_PER_APP];
+        bool prevMin[MAX_WIDS_PER_APP];
+        bool prevFull[MAX_WIDS_PER_APP];
+        bool prevOnSpace[MAX_WIDS_PER_APP];
+        int prevCount = 0;
+        os_unfair_lock_lock(&gAppsLock);
+        ObservedApp *snap = findAppLocked(pid);
+        if (snap) {
+            prevCount = snap->widCount;
+            for (int i = 0; i < prevCount; i++) {
+                prevWids[i] = snap->wids[i];
+                prevMin[i] = snap->minimized[i];
+                prevFull[i] = snap->fullScreen[i];
+                prevOnSpace[i] = snap->onCurrentSpace[i];
+            }
+        }
+        os_unfair_lock_unlock(&gAppsLock);
+
         uint64_t activeSpaces[32];
-        int activeCount = copyActiveSpaceIDs(activeSpaces, 32);
+        int activeCount = -1; // lazily fetched only if a new window needs space check
 
         uint32_t newWids[MAX_WIDS_PER_APP];
         AXUIElementRef newEls[MAX_WIDS_PER_APP];
@@ -609,13 +680,33 @@ static void rescanPid(pid_t pid, bool emitInitial) {
             AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(list, i);
             CGWindowID wid = 0;
             if (_AXUIElementGetWindow(win, &wid) != kAXErrorSuccess || !wid) continue;
+
+            int knownIdx = -1;
+            for (int k = 0; k < prevCount; k++) {
+                if (prevWids[k] == wid) { knownIdx = k; break; }
+            }
+            if (knownIdx >= 0) {
+                newWids[newCount] = wid;
+                newEls[newCount] = (AXUIElementRef)CFRetain(win);
+                newMin[newCount] = prevMin[knownIdx];
+                newFull[newCount] = prevFull[knownIdx];
+                newOnSpace[newCount] = prevOnSpace[knownIdx];
+                newCount++;
+                continue;
+            }
+
             bool isMin = false, isFull = false;
             if (!classifyWindow(win, wid, &isMin, &isFull)) continue;
+            bool onSpace = true;
+            if (emitInitial) {
+                if (activeCount < 0) activeCount = copyActiveSpaceIDs(activeSpaces, 32);
+                onSpace = slWidInSpaces(wid, activeSpaces, activeCount);
+            }
             newWids[newCount] = wid;
             newEls[newCount] = (AXUIElementRef)CFRetain(win);
             newMin[newCount] = isMin;
             newFull[newCount] = isFull;
-            newOnSpace[newCount] = slWidInSpaces(wid, activeSpaces, activeCount);
+            newOnSpace[newCount] = onSpace;
             newCount++;
         }
         CFRelease(list);
@@ -735,6 +826,38 @@ static void refreshAllSpacesAsync(void) {
     });
 }
 
+static bool tryRegisterNewWindow(pid_t pid, uint32_t wid, AXUIElementRef winEl, const char *appName, uint64_t gen) {
+    if (!winEl || !wid || pid <= 0) return false;
+    bool already = false;
+    os_unfair_lock_lock(&gAppsLock);
+    ObservedApp *check = findAppLocked(pid);
+    already = (check == NULL) || (findWidIndex(check, wid) >= 0);
+    os_unfair_lock_unlock(&gAppsLock);
+    if (already) return true;
+
+    bool isMin = false, isFull = false;
+    if (!classifyWindow(winEl, wid, &isMin, &isFull)) return false;
+
+    bool inserted = false;
+    os_unfair_lock_lock(&gAppsLock);
+    ObservedApp *cur = findAppLocked(pid);
+    if (cur && findWidIndex(cur, wid) < 0 && cur->widCount < MAX_WIDS_PER_APP) {
+        int idx = cur->widCount++;
+        cur->wids[idx] = wid;
+        cur->winEls[idx] = (AXUIElementRef)CFRetain(winEl);
+        cur->minimized[idx] = isMin;
+        cur->fullScreen[idx] = isFull;
+        cur->onCurrentSpace[idx] = true;
+        inserted = true;
+    }
+    os_unfair_lock_unlock(&gAppsLock);
+    if (inserted) {
+        attachWindowNotifs(pid, wid, winEl);
+        emitLuaEvent("created", wid, pid, appName, gen);
+    }
+    return true;
+}
+
 static void queryFocusedWindowForPid(pid_t pid, uint64_t gen) {
     dispatch_queue_t worker = NULL;
     char appName[128] = {0};
@@ -766,6 +889,7 @@ static void queryFocusedWindowForPid(pid_t pid, uint64_t gen) {
             if (winRef) {
                 CGWindowID wid = 0;
                 if (_AXUIElementGetWindow((AXUIElementRef)winRef, &wid) == kAXErrorSuccess && wid) {
+                    tryRegisterNewWindow(pid, wid, (AXUIElementRef)winRef, nameCopy, gen);
                     emitLuaEvent("focused", wid, pid, nameCopy, gen);
                 }
                 CFRelease(winRef);
@@ -845,34 +969,12 @@ static void axCallback(AXObserverRef obs, AXUIElementRef element, CFStringRef no
 
         if (CFEqual(notifCopy, kAXWindowCreatedNotification)) {
             if (elCopy && wid) {
-                bool isMin = false, isFull = false;
-                if (classifyWindow(elCopy, wid, &isMin, &isFull)) {
-                    uint64_t activeSpaces[32];
-                    int activeCount = copyActiveSpaceIDs(activeSpaces, 32);
-                    bool onSpace = slWidInSpaces(wid, activeSpaces, activeCount);
-                    bool inserted = false;
-                    os_unfair_lock_lock(&gAppsLock);
-                    ObservedApp *cur = findAppLocked(pid);
-                    if (cur && findWidIndex(cur, wid) < 0 && cur->widCount < MAX_WIDS_PER_APP) {
-                        int idx = cur->widCount++;
-                        cur->wids[idx] = wid;
-                        cur->winEls[idx] = (AXUIElementRef)CFRetain(elCopy);
-                        cur->minimized[idx] = isMin;
-                        cur->fullScreen[idx] = isFull;
-                        cur->onCurrentSpace[idx] = onSpace;
-                        inserted = true;
-                    }
-                    os_unfair_lock_unlock(&gAppsLock);
-                    if (inserted) {
-                        attachWindowNotifs(pid, wid, elCopy);
-                        emitLuaEvent("created", wid, pid, nameCopy, gen);
-                    }
-                } else {
+                if (!tryRegisterNewWindow(pid, wid, elCopy, nameCopy, gen)) {
                     // Half-initialized window (e.g. initial size < 40x40 or
                     // subrole not populated yet): retry once after 60ms.
                     dispatch_after(
                         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)),
-                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                        dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
                         ^{
                             if (atomic_load(&gRunning) && atomic_load(&gGeneration) == gen) {
                                 rescanPid(pid, false);
@@ -889,39 +991,7 @@ static void axCallback(AXObserverRef obs, AXUIElementRef element, CFStringRef no
             }
         } else if (CFEqual(notifCopy, kAXFocusedWindowChangedNotification)) {
             if (wid) {
-                // If focus arrived before kAXWindowCreatedNotification/rescanPid
-                // finished, classify and register the window right here so
-                // "created" always precedes "focused" with zero extra latency.
-                bool needsInsert = false;
-                os_unfair_lock_lock(&gAppsLock);
-                ObservedApp *cur = findAppLocked(pid);
-                if (cur && findWidIndex(cur, wid) < 0) needsInsert = true;
-                os_unfair_lock_unlock(&gAppsLock);
-                if (needsInsert && elCopy) {
-                    bool isMin = false, isFull = false;
-                    if (classifyWindow(elCopy, wid, &isMin, &isFull)) {
-                        uint64_t activeSpaces[32];
-                        int activeCount = copyActiveSpaceIDs(activeSpaces, 32);
-                        bool onSpace = slWidInSpaces(wid, activeSpaces, activeCount);
-                        bool inserted = false;
-                        os_unfair_lock_lock(&gAppsLock);
-                        ObservedApp *cur2 = findAppLocked(pid);
-                        if (cur2 && findWidIndex(cur2, wid) < 0 && cur2->widCount < MAX_WIDS_PER_APP) {
-                            int idx = cur2->widCount++;
-                            cur2->wids[idx] = wid;
-                            cur2->winEls[idx] = (AXUIElementRef)CFRetain(elCopy);
-                            cur2->minimized[idx] = isMin;
-                            cur2->fullScreen[idx] = isFull;
-                            cur2->onCurrentSpace[idx] = onSpace;
-                            inserted = true;
-                        }
-                        os_unfair_lock_unlock(&gAppsLock);
-                        if (inserted) {
-                            attachWindowNotifs(pid, wid, elCopy);
-                            emitLuaEvent("created", wid, pid, nameCopy, gen);
-                        }
-                    }
-                }
+                if (elCopy) tryRegisterNewWindow(pid, wid, elCopy, nameCopy, gen);
                 emitLuaEvent("focused", wid, pid, nameCopy, gen);
             }
         } else if (CFEqual(notifCopy, kAXWindowMiniaturizedNotification)) {
@@ -998,11 +1068,13 @@ static void onSLWindowCreated(uint32_t event, void *data, size_t length, void *c
     if (tracked) {
         rescanPid(pid, false);
     } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
+        CFRunLoopRef mainLoop = CFRunLoopGetMain();
+        CFRunLoopPerformBlock(mainLoop, kCFRunLoopCommonModes, ^{
             if (!atomic_load(&gRunning)) return;
             NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
             if (app) attachApp(app, true, false);
         });
+        CFRunLoopWakeUp(mainLoop);
     }
 }
 
@@ -1027,7 +1099,9 @@ static void attachApp(NSRunningApplication *app, bool scanWindows, bool emitInit
             strlcpy(a->bundleID, bundle, sizeof(a->bundleID));
             char label[64];
             snprintf(label, sizeof(label), "hyprspoon.obs.%d", pid);
-            a->worker = dispatch_queue_create(label, DISPATCH_QUEUE_SERIAL);
+            dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+            a->worker = dispatch_queue_create(label, attr);
             gApps[gAppCount++] = a;
             added = true;
         }
