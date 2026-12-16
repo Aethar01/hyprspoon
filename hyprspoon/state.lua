@@ -67,6 +67,21 @@ S.defaults = {
     -- after it (see hyprspoon/spaces.lua).
     displays = {},
 
+    -- Monitor topology profiles: automatically selects the most specific profile
+    -- whose `displays` names/UUIDs are all connected (applying its workspace
+    -- assignments, tiling gaps, and default layout on start and display changes).
+    profiles = {},
+
+    -- Workspace hiding strategy:
+    --   "park"   (default): corner-park hidden windows on the display edge
+    --   "hybrid": hide apps via NSRunningApplication:hide() when ALL their
+    --             windows are on hidden workspaces, and corner-park only
+    --             split-workspace or `park = true` apps.
+    hideStrategy = "park",
+    -- What happens if an app hidden by hybrid mode is unhidden externally
+    -- (Cmd+Tab, Dock click, notification): "switchToWorkspace" or "rehide".
+    unhidePolicy = "switchToWorkspace",
+
     -- Workspaces with names, after 1 to 10: scratchpads, shown over the
     -- workspace on the display (see hyprspoon/spaces.lua).
     namedWorkspaces = { "A", "S", "D" },

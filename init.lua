@@ -100,6 +100,8 @@ local Group = require("hyprspoon.group")
 local Groupbar = require("hyprspoon.groupbar")
 local Scroll = require("hyprspoon.scroll")
 local Tracker = require("hyprspoon.tracker")
+local Profiles = require("hyprspoon.profiles")
+local Switcher = require("hyprspoon.switcher")
 
 -- The public API. Actions are plain functions (no `self`), so they can be
 -- handed straight to hs.hotkey.bind; start and stop are Spoon methods.
@@ -113,6 +115,15 @@ local M = {
     balance = Actions.balance,
     closeWindow = Actions.closeWindow,
     focus = Actions.focus,
+    activeProfile = Profiles.active,
+    applyProfile = function(name)
+        local changed = Profiles.apply(name)
+        if changed then
+            Spaces.screensChanged()
+            Layout.scheduleRetile(true)
+        end
+        return changed
+    end,
     focusFloat = Actions.focusFloat,
     -- groupNext(), groupPrev(), moveOutOfGroup(): for tiles holding several
     -- windows, show the next or previous one, or take the focused one out
@@ -166,6 +177,7 @@ local M = {
     toggleMaximize = Actions.toggleMaximize,
     toggleFill = Actions.toggleFill,
     toggleOverview = Overview.toggle,
+    toggleSwitcher = Switcher.toggle,
     -- togglePin(): pin/unpin the focused window on its display; no arguments.
     -- A tile floats first (centred with tiling on). Unpinning keeps it floating.
     -- Works with tiling off; no focused window means no change.
@@ -199,7 +211,7 @@ local function hotkeyActions()
     local actions = {}
     for _, name in ipairs({ "closeWindow", "toggleFill", "toggleMaximize", "toggleTiling",
         "toggleWorkspaceTiling", "toggleFloat", "togglePin", "focusFloat", "toggleSplit", "balance",
-        "rotate", "mirror", "cycleLayout", "toggleOverview", "gotoPreviousWorkspace", "togglePseudo",
+        "rotate", "mirror", "cycleLayout", "toggleOverview", "toggleSwitcher", "gotoPreviousWorkspace", "togglePseudo",
         "toggleGroup", "groupNext", "groupPrev", "moveOutOfGroup", "consumeIntoColumn",
         "expelFromColumn", "centerColumn", "centerVisibleColumns", "expandColumn" }) do
         actions[name] = M[name]
@@ -437,6 +449,7 @@ function M.stop()
     if S.running.ffmTimer then S.running.ffmTimer:stop() end
     if Util.stop then Util.stop() end
     Slide.stop()
+    Switcher.stop()
     Groupbar.stop()
     Layout.stop()
     Spaces.stop()
@@ -544,6 +557,8 @@ function M:start(opts)
     for k in pairs(Util.windowRules) do Util.windowRules[k] = nil end
     Util.forgetManagedWindows()
     S.cfg = Util.deepMerge(S.defaults, opts or {})
+    Profiles.captureBaseline()
+    Profiles.refresh()
     buildDefaultHotkeys()
 
     hs.window.animationDuration = 0
@@ -1039,6 +1054,7 @@ function M:start(opts)
     -- one) a while after announcing the change, so look again once it has.
     S.running.screenWatcher = hs.screen.watcher.new(function()
         Overview.stop()
+        Profiles.refresh()
         Hooks.fire("display")
         Spaces.screensChanged()
         Layout.scheduleRetile(true)

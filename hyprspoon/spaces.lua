@@ -89,6 +89,8 @@ local info = {}   -- window id -> { app = bundle id, title = } for hyprspoon/res
 local pins = {}   -- window id -> until when its workspace ignores its display
 local pinned = {} -- window id -> true for a window pinned to every workspace of its display
 local under = {}  -- screen UUID -> numbered workspace beneath the named one it shows
+local hiddenApps = {} -- pid -> true for apps hidden by hybrid workspace hiding
+local unhideWatcher = nil
 
 -- Derived by refresh() from the above and the connected displays.
 local connected = {} -- screen UUID -> hs.screen
@@ -132,7 +134,7 @@ local saveTimer = nil
 local function saveNow()
     if saveTimer then saveTimer:stop() saveTimer = nil end
     local out = { boot = Tree.bootTime, active = {}, under = {}, home = {}, of = {}, parked = {}, info = {},
-        pinned = {} }
+        pinned = {}, hiddenApps = {} }
     for uuid, n in pairs(active) do out.active[uuid] = n end
     for uuid, n in pairs(under) do out.under[uuid] = n end
     for n, uuid in pairs(home) do out.home[tostring(n)] = uuid end
@@ -142,6 +144,7 @@ local function saveNow()
     end
     for id, f in pairs(parked) do out.parked[tostring(id)] = f end
     for id in pairs(pinned) do out.pinned[tostring(id)] = true end
+    for pid in pairs(hiddenApps) do out.hiddenApps[tostring(pid)] = true end
     hs.settings.set(STATE_KEY, out)
 end
 
@@ -156,7 +159,7 @@ local function save()
 end
 
 local function loadState()
-    active, under, home, of, parked, pins, pinned, info = {}, {}, {}, {}, {}, {}, {}, {}
+    active, under, home, of, parked, pins, pinned, info, hiddenApps = {}, {}, {}, {}, {}, {}, {}, {}, {}
     local saved = hs.settings.get(STATE_KEY)
     if type(saved) ~= "table" or type(saved.boot) ~= "number"
        or math.abs(saved.boot - Tree.bootTime) >= 120 then
@@ -175,6 +178,7 @@ local function loadState()
         parked[tonumber(id)] = { x = f.x, y = f.y, w = f.w, h = f.h }
     end
     for id in pairs(saved.pinned or {}) do pinned[tonumber(id)] = true end
+    for pid in pairs(saved.hiddenApps or {}) do hiddenApps[tonumber(pid)] = true end
 end
 
 -- The primary display first, then the others left-to-right/top-to-bottom,
@@ -558,8 +562,68 @@ local function liveIDs(ids, others)
     return live
 end
 
--- Parks the windows of workspaces not showing and brings back the rest.
--- Parked windows stay put unless `force` (displays changed, so corners did).
+-- Pure hybrid hide/park classifier (unit-tested in tests/hybrid_hide_test.lua):
+-- Decides which PIDs can be cleanly hidden via `app:hide()` (all their tracked
+-- windows are on hidden workspaces and none are pinned/groupHidden/forcePark)
+-- versus which individual windows must be corner-parked.
+local function classifyHide(records, strategy)
+    local hidePIDs, parkIDs = {}, {}
+    if strategy ~= "hybrid" then
+        for _, r in ipairs(records) do
+            if r.hidden then parkIDs[r.id] = true end
+        end
+        return hidePIDs, parkIDs
+    end
+
+    local hasVisible, forceParkPID, candidatePID = {}, {}, {}
+    for _, r in ipairs(records) do
+        local pid = r.pid
+        if pid and pid > 0 then
+            if not r.hidden or r.pinned then
+                hasVisible[pid] = true
+            elseif r.forcePark or r.groupHidden then
+                forceParkPID[pid] = true
+            else
+                candidatePID[pid] = true
+            end
+        end
+    end
+
+    for pid in pairs(candidatePID) do
+        if not hasVisible[pid] and not forceParkPID[pid] then
+            hidePIDs[pid] = true
+        end
+    end
+
+    for _, r in ipairs(records) do
+        if r.hidden and not (r.pid and hidePIDs[r.pid]) then
+            parkIDs[r.id] = true
+        end
+    end
+    return hidePIDs, parkIDs
+end
+
+local function setAppHidden(pid, hidden)
+    if not (pid and pid > 0 and hs and hs.application and hs.application.applicationForPID) then
+        return false
+    end
+    local app = hs.application.applicationForPID(pid)
+    if not app then return false end
+    local ok = pcall(function()
+        if hidden then app:hide() else app:unhide() end
+    end)
+    return ok
+end
+
+local function unhideAllApps()
+    for pid in pairs(hiddenApps) do
+        setAppHidden(pid, false)
+    end
+    hiddenApps = {}
+end
+
+-- Parks or hybrid-hides the windows of workspaces not showing and brings back
+-- the rest. Parked windows stay put unless `force` (displays changed).
 local function sync(force, keepScratchpads)
     -- A missed window-filter event can leave a dead window ID in `of` or
     -- `parked`, keeping its workspace alive. Reconcile those IDs against
@@ -598,36 +662,103 @@ local function sync(force, keepScratchpads)
 
     -- Every pinned window, not just those listed: a hidden app's too.
     for id in pairs(pinned) do follow(id) end
-    local seen = {}
+
+    -- Gather live window objects + hybrid classification records.
+    local winById = {}
     for _, win in ipairs(Util.managedWindows()) do
         local id = win:id()
-        if id then
-            seen[id] = true
-            local n = of[id]
-            if n then
-                if shown[n] and not groupHidden(id) then
-                    if parked[id] then unpark(win) end
-                elseif force or not parked[id] then
-                    park(win, n)
-                end
-            end
+        if id then winById[id] = win end
+    end
+    for id in pairs(of) do
+        if not winById[id] and not nativeBackground(id) then
+            local w = Util.winByID and Util.winByID[id]
+            if w and w:id() == id then winById[id] = w end
         end
     end
-    -- A live window temporarily missing from windowFilter (e.g. transient
-    -- filter glitch or AX kind retry) must still unpark when its workspace
-    -- comes back and park when its workspace leaves.
+
+    local strategy = (S.cfg and S.cfg.hideStrategy) or "park"
+    local records = {}
     for id, n in pairs(of) do
-        if not seen[id] and not nativeBackground(id) then
-            local win = Util.winByID and Util.winByID[id]
-            if win and win:id() == id then
-                if shown[n] and not groupHidden(id) then
-                    if parked[id] then unpark(win) end
-                elseif force or not parked[id] then
+        if not nativeBackground(id) then
+            local win = winById[id]
+            local pid = (Util.pidByID and Util.pidByID[id]) or (win and win.pid and win:pid()) or nil
+            local gHidden = groupHidden(id)
+            local isVis = shown[n] ~= nil and not behind[n] and not gHidden
+            local rule = win and Util.rulesFor and Util.rulesFor(win, true) or nil
+            records[#records + 1] = {
+                id = id,
+                pid = pid,
+                workspace = n,
+                hidden = not isVis,
+                pinned = pinned[id] == true,
+                groupHidden = gHidden,
+                forcePark = rule and rule.park == true or false,
+            }
+        end
+    end
+
+    local desiredHidePIDs, desiredParkIDs = classifyHide(records, strategy)
+
+    -- Step A: Unhide apps that now have visible windows BEFORE unparking/tiling.
+    local unhidAny = false
+    for pid in pairs(hiddenApps) do
+        if not desiredHidePIDs[pid] then
+            setAppHidden(pid, false)
+            hiddenApps[pid] = nil
+            unhidAny = true
+        end
+    end
+    if unhidAny then
+        -- Refresh managed cache since unhidden apps rejoin window lists.
+        if Util.forgetManagedWindows then Util.forgetManagedWindows() end
+    end
+
+    -- Step B: Unpark windows that are visible or moving to app-hide, and park the rest.
+    for id, win in pairs(winById) do
+        local n = of[id]
+        if n then
+            if desiredParkIDs[id] then
+                if force or not parked[id] then
                     park(win, n)
+                end
+            else
+                if parked[id] then
+                    unpark(win)
+                end
+                -- If this window belongs to an app we're about to hide, drop its border cleanly.
+                local pid = (Util.pidByID and Util.pidByID[id]) or (win.pid and win:pid())
+                if pid and desiredHidePIDs[pid] and Border.forget then
+                    Border.forget(id)
                 end
             end
         end
     end
+
+    -- Step C: Hide newly-hidden single-workspace apps (non-focused PIDs first,
+    -- focused PID last) and extend bounce suppression so macOS hide-cascade
+    -- activation never pulls us back to the workspace we just left.
+    local focusedID = Util.focusHistory and Util.focusHistory[1]
+    local focusedPID = focusedID and Util.pidByID and Util.pidByID[focusedID]
+    local toHide = {}
+    for pid in pairs(desiredHidePIDs) do
+        if not hiddenApps[pid] then toHide[#toHide + 1] = pid end
+    end
+    if #toHide > 0 then
+        table.sort(toHide, function(a, b)
+            if a == focusedPID then return false end
+            if b == focusedPID then return true end
+            return a < b
+        end)
+        local now = hs.timer.secondsSinceEpoch()
+        lastSwitch = math.max(lastSwitch, now)
+        S.settleUntil = math.max(S.settleUntil or 0, now + 0.45)
+        for _, pid in ipairs(toHide) do
+            if setAppHidden(pid, true) then
+                hiddenApps[pid] = true
+            end
+        end
+    end
+
     forgetEmpty()
     Focus.invalidateWindowCache()
     save()
@@ -1470,7 +1601,12 @@ end
 -- the next start parks them again. For quitting: nothing would be left to
 -- bring them back.
 function M.unparkAll()
-    if reloading or next(parked) == nil then return end
+    if reloading then return end
+    unhideAllApps()
+    if next(parked) == nil then
+        saveNow()
+        return
+    end
     -- Windows of hidden apps aren't in the filter's list.
     for _, win in ipairs(hs.window.allWindows()) do
         local f = win:id() and parked[win:id()]
@@ -1492,9 +1628,15 @@ function M.rescue()
     local frames = {}
     local saved = hs.settings.get(STATE_KEY)
     if type(saved) == "table" and type(saved.boot) == "number"
-       and math.abs(saved.boot - Tree.bootTime) < 120 and type(saved.parked) == "table" then
-        for id, f in pairs(saved.parked) do frames[tonumber(id)] = f end
+       and math.abs(saved.boot - Tree.bootTime) < 120 then
+        if type(saved.parked) == "table" then
+            for id, f in pairs(saved.parked) do frames[tonumber(id)] = f end
+        end
+        if type(saved.hiddenApps) == "table" then
+            for pid in pairs(saved.hiddenApps) do hiddenApps[tonumber(pid)] = true end
+        end
     end
+    unhideAllApps()
     for id, f in pairs(parked) do frames[id] = f end
     local live = liveIDs(frames)
     if live then
@@ -1811,19 +1953,71 @@ function M.diagnostics()
     }
 end
 
+function M.allTrackedIDs()
+    local ids = {}
+    for id in pairs(of) do ids[#ids + 1] = id end
+    table.sort(ids)
+    return ids
+end
+
+function M.currentWorkspace()
+    local scr = hs and hs.mouse and hs.mouse.getCurrentScreen and hs.mouse.getCurrentScreen()
+        or (hs and hs.screen and hs.screen.primaryScreen and hs.screen.primaryScreen())
+    local uuid = scr and scr.getUUID and scr:getUUID()
+    return uuid and active[uuid] or nil
+end
+
 function M.start()
     lastScreenSig = screenSignature()
     refresh()
     sync(false)
+    if hs and hs.application and hs.application.watcher and not unhideWatcher then
+        unhideWatcher = hs.application.watcher.new(function(_, event, app)
+            if event ~= hs.application.watcher.unhidden or not app then return end
+            local pid = app:pid()
+            if not (pid and hiddenApps[pid]) then return end
+            -- Ignore unhides triggered during our own switch settle window.
+            if hs.timer.secondsSinceEpoch() < (lastSwitch + 0.45) then return end
+            hiddenApps[pid] = nil
+            local policy = (S.cfg and S.cfg.unhidePolicy) or "switchToWorkspace"
+            if policy == "rehide" then
+                setAppHidden(pid, true)
+                hiddenApps[pid] = true
+                return
+            end
+            -- Switch to the MRU workspace holding a window of this app.
+            local targetWS = nil
+            for _, id in ipairs(Util.focusHistory or {}) do
+                if (Util.pidByID and Util.pidByID[id]) == pid and of[id] then
+                    targetWS = of[id]
+                    break
+                end
+            end
+            if not targetWS then
+                for id, n in pairs(of) do
+                    if (Util.pidByID and Util.pidByID[id]) == pid then
+                        targetWS = n
+                        break
+                    end
+                end
+            end
+            if targetWS and not shown[targetWS] then
+                M.gotoWorkspace(targetWS)
+            end
+        end):start()
+    end
 end
 
 -- Flushes a pending save (reload, shutdown).
 function M.stop()
     lastScreenSig = nil
     S.spaceFocusWin = nil
+    if unhideWatcher then unhideWatcher:stop() unhideWatcher = nil end
     if ruleSwitchTimer then ruleSwitchTimer:stop() ruleSwitchTimer = nil end
     if saveTimer then saveNow() end
 end
+
+M.classifyHide = classifyHide
 
 M.park = function(win, n, force)
     local id = win and win:id()
