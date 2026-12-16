@@ -4,6 +4,7 @@
 -- fuzzy subsequence > focus MRU.
 --   Enter:             switch to window's workspace and focus it
 --   Shift/Alt+Enter:   summon window to the current workspace and focus it
+--   Cmd+J / Cmd+K:     move selection down / up
 --   Esc:               dismiss
 
 local M = {}
@@ -19,8 +20,63 @@ local Focus = lazy("focus")
 local Layout = lazy("layout")
 
 local chooser = nil
+local navTap = nil
 local cachedCandidates = {}
+local visibleCount = 0
 local isOpen = false
+
+-- Pure helper for clamped row stepping (1-indexed, matching clipboard chooser).
+function M._nextRow(current, count, delta)
+    if not count or count <= 0 then return 0 end
+    local cur = (current and current >= 1 and current <= count) and current or 1
+    return math.max(1, math.min(count, cur + delta))
+end
+
+-- Moves the switcher selection ("up" / "down") when open; returns true if handled.
+-- Lets configs with global Cmd+J/K hotkeys (e.g. arrow-layer bindings) drive the
+-- switcher directly without posting synthetic arrow events.
+function M.moveSelection(dir)
+    if (dir ~= "up" and dir ~= "down") or not (chooser and chooser:isVisible()) then
+        return false
+    end
+    if visibleCount > 0 then
+        local cur = chooser:selectedRow() or 1
+        chooser:selectedRow(M._nextRow(cur, visibleCount, dir == "down" and 1 or -1))
+    end
+    return true
+end
+
+local function stopNavTap()
+    if navTap then
+        pcall(function() navTap:stop() end)
+        navTap = nil
+    end
+end
+
+local function startNavTap()
+    stopNavTap()
+    if not (hs and hs.eventtap and hs.eventtap.new and hs.eventtap.event and hs.eventtap.event.types) then
+        return
+    end
+    local keyJ = hs.keycodes and hs.keycodes.map and hs.keycodes.map.j or 38
+    local keyK = hs.keycodes and hs.keycodes.map and hs.keycodes.map.k or 40
+    navTap = hs.eventtap.new({ hs.eventtap.event.types.keyDown }, function(ev)
+        if not (isOpen and chooser) then return false end
+        local flags = ev:getFlags()
+        if not (flags and flags:containExactly({ "cmd" })) then return false end
+        local code = ev:getKeyCode()
+        local delta = nil
+        if code == keyJ then delta = 1
+        elseif code == keyK then delta = -1
+        else return false end
+        if visibleCount > 0 then
+            local cur = chooser:selectedRow() or 1
+            chooser:selectedRow(M._nextRow(cur, visibleCount, delta))
+        end
+        return true
+    end)
+    navTap:start()
+end
 
 -- Pure fuzzy subsequence scorer. Returns nil if `needle` is not a subsequence
 -- of `haystack`, otherwise a positive score rewarding consecutive matches and
@@ -158,6 +214,7 @@ end
 
 local function activateChoice(choice)
     isOpen = false
+    stopNavTap()
     if not choice or not choice.wid then return end
     local mods = hs and hs.eventtap and hs.eventtap.checkKeyboardModifiers and hs.eventtap.checkKeyboardModifiers() or {}
     local summon = mods.shift or mods.alt
@@ -189,36 +246,45 @@ function M.toggle()
     if isOpen and chooser then
         chooser:hide()
         isOpen = false
+        stopNavTap()
         return
     end
     cachedCandidates = collectCandidates()
     if not chooser then
         chooser = hs.chooser.new(activateChoice)
         chooser:searchSubText(false)
-        chooser:placeholderText("Switch window  (Enter: focus · Shift+Enter: summon · Esc: close)")
+        chooser:placeholderText("Switch window  (Cmd+J/K · Enter: focus · Shift+Enter: summon · Esc: close)")
         chooser:rows(10)
         chooser:width(42)
         chooser:queryChangedCallback(function(query)
             if not chooser then return end
-            chooser:choices(toChooserRows(M.rank(cachedCandidates, query)))
+            local rows = toChooserRows(M.rank(cachedCandidates, query))
+            visibleCount = #rows
+            chooser:choices(rows)
         end)
         chooser:hideCallback(function()
             isOpen = false
+            stopNavTap()
         end)
     end
     chooser:query("")
-    chooser:choices(toChooserRows(M.rank(cachedCandidates, "")))
+    local rows = toChooserRows(M.rank(cachedCandidates, ""))
+    visibleCount = #rows
+    chooser:choices(rows)
     isOpen = true
+    startNavTap()
     chooser:show()
 end
 
 function M.stop()
+    stopNavTap()
     if chooser then
         pcall(function() chooser:hide() end)
         pcall(function() chooser:delete() end)
         chooser = nil
     end
     cachedCandidates = {}
+    visibleCount = 0
     isOpen = false
 end
 

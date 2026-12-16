@@ -45,4 +45,12 @@ assertEq(zpr[1].id, 2, "fuzzy subsequence 'zpr' matches Zen Pull Requests")
 local none = Switcher.rank(candidates, "zzzzzz")
 assertEq(#none, 0, "unmatched query returns empty")
 
+-- Row stepping for Cmd+J / Cmd+K navigation (1-indexed, clamped like clipboard chooser).
+assertEq(Switcher._nextRow(1, 5, 1), 2, "Cmd+J moves down 1 -> 2")
+assertEq(Switcher._nextRow(5, 5, 1), 5, "Cmd+J clamps at bottom")
+assertEq(Switcher._nextRow(2, 5, -1), 1, "Cmd+K moves up 2 -> 1")
+assertEq(Switcher._nextRow(1, 5, -1), 1, "Cmd+K clamps at top")
+assertEq(Switcher._nextRow(0, 5, 1), 2, "unselected row steps from 1 -> 2")
+assertEq(Switcher._nextRow(1, 0, 1), 0, "empty list returns 0")
+
 print("Switcher tests passed")

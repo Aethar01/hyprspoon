@@ -179,6 +179,7 @@ local M = {
     toggleFill = Actions.toggleFill,
     toggleOverview = Overview.toggle,
     toggleSwitcher = Switcher.toggle,
+    switcherMove = Switcher.moveSelection,
     -- togglePin(): pin/unpin the focused window on its display; no arguments.
     -- A tile floats first (centred with tiling on). Unpinning keeps it floating.
     -- Works with tiling off; no focused window means no change.
