@@ -831,8 +831,9 @@ local function captureRetile(key, screen, byID, animates, makePlan, apply)
                 local f = bounds[p.id] or win:frame()
                 -- Only windows on show: a parked one has no picture to take.
                 if overlapsRect(f, sf) then
-                    -- After a reload nothing counts as new.
-                    local new = before ~= nil and not before[p.id]
+                    -- After a reload nothing counts as new; a brand-new window
+                    -- (`snapNew[id]`) still pops in cleanly even on an empty workspace.
+                    local new = (before ~= nil and not before[p.id]) or snapNew[p.id] == true
                     if new or not framesMatch(f, to) then moved = true end
                     tiles[#tiles + 1] = {
                         wid = p.id,

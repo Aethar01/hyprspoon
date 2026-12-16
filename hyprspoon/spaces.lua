@@ -90,6 +90,8 @@ local pins = {}   -- window id -> until when its workspace ignores its display
 local pinned = {} -- window id -> true for a window pinned to every workspace of its display
 local under = {}  -- screen UUID -> numbered workspace beneath the named one it shows
 local hiddenApps = {} -- pid -> true for apps hidden by hybrid workspace hiding
+local unhidingPids = {} -- pid -> timestamp when sync() requested app:unhide()
+local pendingUnhideFocus = nil -- { ws = n, warp = bool, at = ts } while waiting on async unhide
 local unhideWatcher = nil
 
 -- Derived by refresh() from the above and the connected displays.
@@ -682,6 +684,7 @@ local function sync(force, keepScratchpads)
         if not nativeBackground(id) then
             local win = winById[id]
             local pid = (Util.pidByID and Util.pidByID[id]) or (win and win.pid and win:pid()) or nil
+            if pid and Util.pidByID and not Util.pidByID[id] then Util.pidByID[id] = pid end
             local gHidden = groupHidden(id)
             local isVis = shown[n] ~= nil and not gHidden
             local rule = win and Util.rulesFor and Util.rulesFor(win, true) or nil
@@ -692,7 +695,10 @@ local function sync(force, keepScratchpads)
                 hidden = not isVis,
                 pinned = pinned[id] == true,
                 groupHidden = gHidden,
-                forcePark = rule and rule.park == true or false,
+                -- Never transition an already corner-parked window straight into
+                -- app:hide() while hidden: macOS clamps offscreen hidden windows
+                -- to (30, 30) top-left on unhide. Let it unpark visibly first.
+                forcePark = (rule and rule.park == true) or (parked[id] ~= nil),
             }
         end
     end
@@ -701,12 +707,18 @@ local function sync(force, keepScratchpads)
 
     -- Step A: Unhide apps that now have visible windows BEFORE unparking/tiling.
     local unhidAny = false
+    local nowUnhide = hs.timer.secondsSinceEpoch()
     for pid in pairs(hiddenApps) do
         if not desiredHidePIDs[pid] then
-            setAppHidden(pid, false)
+            if setAppHidden(pid, false) then
+                unhidingPids[pid] = nowUnhide
+            end
             hiddenApps[pid] = nil
             unhidAny = true
         end
+    end
+    for pid, at in pairs(unhidingPids) do
+        if nowUnhide - at > 0.6 then unhidingPids[pid] = nil end
     end
     if unhidAny then
         -- Refresh managed cache since unhidden apps rejoin window lists.
@@ -929,10 +941,30 @@ local function focusWorkspace(n, warp, skip)
     end
 
     if target then
+        pendingUnhideFocus = nil
         focusedEmpty = nil
         Focus.focus(target)
         if warp then Util.warpToWindow(target) end
     else
+        -- If a window of workspace `n` belongs to an app we just unhid, macOS
+        -- finishes unhiding asynchronously (~50-100ms). Defer focusing until
+        -- its windowVisible event arrives rather than focusing Hammerspoon.
+        local now = hs.timer.secondsSinceEpoch()
+        local waitingUnhide = false
+        for id, ws in pairs(of) do
+            if ws == n and id ~= skip and not groupHidden(id) and not nativeBackground(id) then
+                local pid = Util.pidByID and Util.pidByID[id]
+                if pid and unhidingPids[pid] and (now - unhidingPids[pid]) <= 0.6 then
+                    waitingUnhide = true
+                    break
+                end
+            end
+        end
+        if waitingUnhide then
+            pendingUnhideFocus = { ws = n, warp = warp == true, at = now }
+            return
+        end
+        pendingUnhideFocus = nil
         S.intent = nil
         hs.focus()
         focusedEmpty = shown[n]
@@ -948,12 +980,39 @@ local function focusWorkspace(n, warp, skip)
     end
 end
 
+-- Called from init.lua when `windowVisible` arrives. Returns true if `win`
+-- belongs to an app we just unhid for a currently shown workspace so the
+-- caller can snap-tile it immediately beneath the workspace slide overlay
+-- (instead of waiting for BSP_RETILE_DELAY or starting a second Slide.retile).
+function M.consumeUnhiding(win)
+    local id = win and win:id()
+    local pid = (id and Util.pidByID and Util.pidByID[id]) or (win and win.pid and win:pid())
+    if not (id and pid) then return false end
+    local at = unhidingPids[pid]
+    if not at then return false end
+    local now = hs.timer.secondsSinceEpoch()
+    if now - at > 0.6 then
+        unhidingPids[pid] = nil
+        return false
+    end
+    local n = of[id]
+    if not (n and shown[n] and not groupHidden(id)) then return false end
+    if pendingUnhideFocus and pendingUnhideFocus.ws == n and (now - pendingUnhideFocus.at) <= 0.6 then
+        local warp = pendingUnhideFocus.warp
+        pendingUnhideFocus = nil
+        focusWorkspace(n, warp)
+    end
+    return true
+end
+
 -- The windows of workspace `n` that slide with it: only visible windows on
 -- the current Space, not pinned, group-hidden, scrolled-away, or off-Space
 -- ones (an off-Space full-screen window captures as a full-display black box).
+-- Also includes windows of hybrid-hidden apps on workspace `n` so Slide.switch
+-- matches its cached picture (`kept[uuid][n]`) and slides it in smoothly.
 local function windowsOf(n)
     local Scroll = package.loaded["hyprspoon.scroll"]
-    local ids = {}
+    local ids, seen = {}, {}
     for _, win in ipairs(Util.managedWindows()) do
         local id = win:id()
         if id and of[id] == n and not pinned[id] and not nativeBackground(id)
@@ -961,6 +1020,21 @@ local function windowsOf(n)
            and not (S.offSpace and S.offSpace[id])
            and not (Scroll and Scroll.isAway and Scroll.isAway(id)) then
             ids[#ids + 1] = id
+            seen[id] = true
+        end
+    end
+    if next(hiddenApps) then
+        for id, ws in pairs(of) do
+            if ws == n and not seen[id] and not pinned[id] and not nativeBackground(id)
+               and not groupHidden(id) and not (S.fullscreen and S.fullscreen[id])
+               and not (S.offSpace and S.offSpace[id])
+               and not (Scroll and Scroll.isAway and Scroll.isAway(id)) then
+                local pid = Util.pidByID and Util.pidByID[id]
+                if pid and hiddenApps[pid] then
+                    ids[#ids + 1] = id
+                    seen[id] = true
+                end
+            end
         end
     end
     return ids
@@ -1415,8 +1489,13 @@ function M.place(win, force)
     if shown[n] and not groupHidden(id) then
         if parked[id] then unpark(win) end
     elseif not parked[id] then
-        park(win, n)
-        save()
+        local pid = (Util.pidByID and Util.pidByID[id]) or (win.pid and win:pid())
+        -- Don't corner-park a window whose app is intentionally hidden by
+        -- hybrid app-hiding (e.g. a transient visibility event mid-hide).
+        if not (pid and hiddenApps[pid]) then
+            park(win, n)
+            save()
+        end
     elseif force then
         -- Our own parking echoes back as moves too.
         local f = win:frame()
@@ -2012,6 +2091,8 @@ end
 function M.stop()
     lastScreenSig = nil
     S.spaceFocusWin = nil
+    unhidingPids = {}
+    pendingUnhideFocus = nil
     if unhideWatcher then unhideWatcher:stop() unhideWatcher = nil end
     if ruleSwitchTimer then ruleSwitchTimer:stop() ruleSwitchTimer = nil end
     if saveTimer then saveNow() end

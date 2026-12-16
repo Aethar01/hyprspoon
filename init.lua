@@ -957,6 +957,19 @@ function M:start(opts)
                 and (event == hs.window.filter.windowAllowed or event == hs.window.filter.windowVisible)
                 and Layout.wasRecentlyCreated and Layout.wasRecentlyCreated(id))
         local inFilter = Util.inGetWindows and Util.inGetWindows()
+        -- A hybrid-hidden app completing its async app:unhide() during a
+        -- workspace switch: snap-tile immediately beneath the slide overlay
+        -- without waiting for BSP_RETILE_DELAY or starting a second Slide.retile.
+        if not inFilter and win and event == hs.window.filter.windowVisible
+           and Spaces.consumeUnhiding and Spaces.consumeUnhiding(win) then
+            local prev = S.instantLayout
+            S.instantLayout = true
+            Layout.tileNow(true)
+            S.instantLayout = prev
+            Layout.scheduleRecheck()
+            if S.overviewOpen and Overview.refresh then Overview.refresh() end
+            return
+        end
         if created and id and not S.applied[id] and Layout.markNewWindow then
             Layout.markNewWindow(id)
         end

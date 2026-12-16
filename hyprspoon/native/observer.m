@@ -431,7 +431,7 @@ static bool classifyWindow(AXUIElementRef win, uint32_t wid, bool *outMin, bool 
 
 static void rescanPid(pid_t pid, bool emitInitial);
 static void axCallback(AXObserverRef obs, AXUIElementRef element, CFStringRef notification, void *refcon);
-static void attachApp(NSRunningApplication *app, bool scanWindows);
+static void attachApp(NSRunningApplication *app, bool scanWindows, bool emitInitial);
 
 static void attachWindowNotifs(pid_t pid, uint32_t wid, AXUIElementRef winEl) {
     if (!winEl || !wid || pid <= 0) return;
@@ -479,7 +479,7 @@ static void detachWindowNotifs(pid_t pid, AXUIElementRef winEl) {
     });
 }
 
-static void attachAppObserverWithRetry(pid_t pid, uint64_t gen, int attempt) {
+static void attachAppObserverWithRetry(pid_t pid, uint64_t gen, int attempt, bool emitInitial) {
     runOnObsThread(false, ^{
         if (!atomic_load(&gRunning) || atomic_load(&gGeneration) != gen) return;
         os_unfair_lock_lock(&gAppsLock);
@@ -496,7 +496,7 @@ static void attachAppObserverWithRetry(pid_t pid, uint64_t gen, int attempt) {
                 dispatch_after(
                     dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-                    ^{ attachAppObserverWithRetry(pid, gen, attempt + 1); }
+                    ^{ attachAppObserverWithRetry(pid, gen, attempt + 1, emitInitial); }
                 );
             }
             return;
@@ -549,7 +549,7 @@ static void attachAppObserverWithRetry(pid_t pid, uint64_t gen, int attempt) {
                 AXObserverAddNotification(obs, existingEls[i], kAXWindowDeminiaturizedNotification, wrc);
                 CFRelease(existingEls[i]);
             }
-            rescanPid(pid, attempt == 0);
+            rescanPid(pid, emitInitial && attempt == 0);
         }
     });
 }
@@ -867,6 +867,18 @@ static void axCallback(AXObserverRef obs, AXUIElementRef element, CFStringRef no
                         attachWindowNotifs(pid, wid, elCopy);
                         emitLuaEvent("created", wid, pid, nameCopy, gen);
                     }
+                } else {
+                    // Half-initialized window (e.g. initial size < 40x40 or
+                    // subrole not populated yet): retry once after 60ms.
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)),
+                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                        ^{
+                            if (atomic_load(&gRunning) && atomic_load(&gGeneration) == gen) {
+                                rescanPid(pid, false);
+                            }
+                        }
+                    );
                 }
             }
         } else if (CFEqual(notifCopy, kAXUIElementDestroyedNotification)) {
@@ -876,7 +888,42 @@ static void axCallback(AXObserverRef obs, AXUIElementRef element, CFStringRef no
                 rescanPid(pid, false);
             }
         } else if (CFEqual(notifCopy, kAXFocusedWindowChangedNotification)) {
-            if (wid) emitLuaEvent("focused", wid, pid, nameCopy, gen);
+            if (wid) {
+                // If focus arrived before kAXWindowCreatedNotification/rescanPid
+                // finished, classify and register the window right here so
+                // "created" always precedes "focused" with zero extra latency.
+                bool needsInsert = false;
+                os_unfair_lock_lock(&gAppsLock);
+                ObservedApp *cur = findAppLocked(pid);
+                if (cur && findWidIndex(cur, wid) < 0) needsInsert = true;
+                os_unfair_lock_unlock(&gAppsLock);
+                if (needsInsert && elCopy) {
+                    bool isMin = false, isFull = false;
+                    if (classifyWindow(elCopy, wid, &isMin, &isFull)) {
+                        uint64_t activeSpaces[32];
+                        int activeCount = copyActiveSpaceIDs(activeSpaces, 32);
+                        bool onSpace = slWidInSpaces(wid, activeSpaces, activeCount);
+                        bool inserted = false;
+                        os_unfair_lock_lock(&gAppsLock);
+                        ObservedApp *cur2 = findAppLocked(pid);
+                        if (cur2 && findWidIndex(cur2, wid) < 0 && cur2->widCount < MAX_WIDS_PER_APP) {
+                            int idx = cur2->widCount++;
+                            cur2->wids[idx] = wid;
+                            cur2->winEls[idx] = (AXUIElementRef)CFRetain(elCopy);
+                            cur2->minimized[idx] = isMin;
+                            cur2->fullScreen[idx] = isFull;
+                            cur2->onCurrentSpace[idx] = onSpace;
+                            inserted = true;
+                        }
+                        os_unfair_lock_unlock(&gAppsLock);
+                        if (inserted) {
+                            attachWindowNotifs(pid, wid, elCopy);
+                            emitLuaEvent("created", wid, pid, nameCopy, gen);
+                        }
+                    }
+                }
+                emitLuaEvent("focused", wid, pid, nameCopy, gen);
+            }
         } else if (CFEqual(notifCopy, kAXWindowMiniaturizedNotification)) {
             if (wid) {
                 os_unfair_lock_lock(&gAppsLock);
@@ -954,12 +1001,12 @@ static void onSLWindowCreated(uint32_t event, void *data, size_t length, void *c
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!atomic_load(&gRunning)) return;
             NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-            if (app) attachApp(app, true);
+            if (app) attachApp(app, true, false);
         });
     }
 }
 
-static void attachApp(NSRunningApplication *app, bool scanWindows) {
+static void attachApp(NSRunningApplication *app, bool scanWindows, bool emitInitial) {
     if (!app) return;
     pid_t pid = app.processIdentifier;
     if (pid <= 0 || pid == getpid()) return;
@@ -988,8 +1035,8 @@ static void attachApp(NSRunningApplication *app, bool scanWindows) {
     os_unfair_lock_unlock(&gAppsLock);
     if (!added) return;
 
-    attachAppObserverWithRetry(pid, atomic_load(&gGeneration), 0);
-    if (scanWindows) rescanPid(pid, true);
+    attachAppObserverWithRetry(pid, atomic_load(&gGeneration), 0, emitInitial);
+    if (scanWindows) rescanPid(pid, emitInitial);
 }
 
 static void detachApp(pid_t pid, bool emitDestroyed) {
@@ -1043,7 +1090,7 @@ static void detachApp(pid_t pid, bool emitDestroyed) {
 
 - (void)appLaunched:(NSNotification *)note {
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-    if (app) attachApp(app, true);
+    if (app) attachApp(app, true, false);
 }
 
 - (void)appTerminated:(NSNotification *)note {
@@ -1064,8 +1111,8 @@ static void detachApp(pid_t pid, bool emitDestroyed) {
     else if (!a->observer) needsObs = true;
     os_unfair_lock_unlock(&gAppsLock);
 
-    if (needsAttach) attachApp(app, true);
-    else if (needsObs) attachAppObserverWithRetry(pid, gen, 0);
+    if (needsAttach) attachApp(app, true, false);
+    else if (needsObs) attachAppObserverWithRetry(pid, gen, 0, false);
     queryFocusedWindowForPid(pid, gen);
 }
 
@@ -1236,7 +1283,7 @@ static int l_start(lua_State *L) {
     [nc addObserver:gWsObserver selector:@selector(spaceChanged:) name:NSWorkspaceActiveSpaceDidChangeNotification object:nil];
 
     for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
-        attachApp(app, true);
+        attachApp(app, true, true);
     }
 
     lua_pushboolean(L, true);
