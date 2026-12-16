@@ -22,6 +22,8 @@ local EVENT_MAP = {
     visible = "windowVisible",
     fullscreened = "windowFullscreened",
     unfullscreened = "windowUnfullscreened",
+    inCurrentSpace = "windowInCurrentSpace",
+    notInCurrentSpace = "windowNotInCurrentSpace",
     titleChanged = "windowTitleChanged",
     moved = "windowMoved",
 }
@@ -36,6 +38,8 @@ local CHANGE_EVENTS = {
     visible = true,
     fullscreened = true,
     unfullscreened = true,
+    inCurrentSpace = true,
+    notInCurrentSpace = true,
 }
 
 local function makeDeadStub(wid, pid, appName)
@@ -175,14 +179,19 @@ function M.new(ignoreApps, nativeOverride)
             local wid = ids[i]
             if wid and not seen[wid] then
                 seen[wid] = true
-                local w = resolveWindow(wid, 0, "", false)
-                if w then
-                    local app = w.application and w:application()
-                    local name = app and app.name and app:name() or ""
-                    if not ignored[name] and not (Util.isPictureInPicture and Util.isPictureInPicture(w)) then
-                        out[#out + 1] = w
+                local w = winCache[wid]
+                if not w then
+                    w = resolveWindow(wid, 0, "", false)
+                    if w then
+                        local app = w.application and w:application()
+                        local name = app and app.name and app:name() or ""
+                        if ignored[name] or (Util.isPictureInPicture and Util.isPictureInPicture(w)) then
+                            winCache[wid] = nil
+                            w = nil
+                        end
                     end
                 end
+                if w then out[#out + 1] = w end
             end
         end
         return out
