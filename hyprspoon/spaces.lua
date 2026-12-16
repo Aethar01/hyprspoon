@@ -683,7 +683,7 @@ local function sync(force, keepScratchpads)
             local win = winById[id]
             local pid = (Util.pidByID and Util.pidByID[id]) or (win and win.pid and win:pid()) or nil
             local gHidden = groupHidden(id)
-            local isVis = shown[n] ~= nil and not behind[n] and not gHidden
+            local isVis = shown[n] ~= nil and not gHidden
             local rule = win and Util.rulesFor and Util.rulesFor(win, true) or nil
             records[#records + 1] = {
                 id = id,

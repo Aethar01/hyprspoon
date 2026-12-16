@@ -452,6 +452,11 @@ S.defaults = {
         -- A prototype (#19); needs hyprspoon.native.slide and Screen
         -- Recording.
         captureRetile = false,
+        -- Replace hs.window.filter with the native C/ObjC observer (observer.so):
+        -- background AXObserver thread + per-app serial AX queues + NSWorkspace
+        -- activation focus + SkyLight level filtering. Falls back automatically
+        -- to hs.window.filter if observer.so is unavailable.
+        nativeObserver = false,
     },
 }
 

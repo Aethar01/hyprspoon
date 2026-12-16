@@ -102,6 +102,7 @@ local Scroll = require("hyprspoon.scroll")
 local Tracker = require("hyprspoon.tracker")
 local Profiles = require("hyprspoon.profiles")
 local Switcher = require("hyprspoon.switcher")
+local Observer = require("hyprspoon.observer")
 
 -- The public API. Actions are plain functions (no `self`), so they can be
 -- handed straight to hs.hotkey.bind; start and stop are Spoon methods.
@@ -607,13 +608,26 @@ function M:start(opts)
             Scroll.onScrollWheel):start()
     end
 
-    local filter = hs.window.filter.new()
-    filter:setDefaultFilter({ allowRoles = Util.MANAGED_ROLES, visible = true })
-    filter:setOverrideFilter({ rejectTitles = Util.PIP_TITLES })
-    for _, app in ipairs(S.cfg.ignoreApps or {}) do
-        filter:rejectApp(app)
+    local filter = nil
+    if S.cfg.experimental and S.cfg.experimental.nativeObserver then
+        filter = Observer.new(S.cfg.ignoreApps)
+        if filter then
+            S.running.nativeObserver = true
+        elseif Util.disableFeature then
+            Util.disableFeature("nativeObserver",
+                Util.nativeError and Util.nativeError("observer") or "unavailable",
+                "falling back to hs.window.filter")
+        end
     end
-    filter:setCurrentSpace(true)
+    if not filter then
+        filter = hs.window.filter.new()
+        filter:setDefaultFilter({ allowRoles = Util.MANAGED_ROLES, visible = true })
+        filter:setOverrideFilter({ rejectTitles = Util.PIP_TITLES })
+        for _, app in ipairs(S.cfg.ignoreApps or {}) do
+            filter:rejectApp(app)
+        end
+        filter:setCurrentSpace(true)
+    end
     S.running.windowFilter = filter
 
     -- A separate read-only filter tracks PiP bounds for hover occlusion.
