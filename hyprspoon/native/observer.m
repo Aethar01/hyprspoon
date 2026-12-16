@@ -1408,7 +1408,11 @@ static int l_start(lua_State *L) {
     [nc addObserver:gWsObserver selector:@selector(appUnhidden:) name:NSWorkspaceDidUnhideApplicationNotification object:nil];
     [nc addObserver:gWsObserver selector:@selector(spaceChanged:) name:NSWorkspaceActiveSpaceDidChangeNotification object:nil];
 
+    // Attach the frontmost app first so its focused window & border appear
+    // immediately after a reload before background apps finish scanning.
+    if (front) attachApp(front, true, true);
     for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
+        if (front && app.processIdentifier == front.processIdentifier) continue;
         attachApp(app, true, true);
     }
 

@@ -219,4 +219,18 @@ Spaces.start()
 Spaces.stop()
 assert(listQueries == beforeList, "native liveIDs avoids hs.window.list(true)")
 
+-- Previous workspace and focusHistory survive reloads.
+assert(written.previous == 2 and written.lastNumbered == 2, "previous/lastNumbered persisted after switch")
+package.loaded["hyprspoon.util"].focusHistory = { 11, 12, 14 }
+Spaces.stop()
+assert(written.focusHistory and written.focusHistory[1] == 11 and written.focusHistory[3] == 14,
+    "focusHistory persisted across reload")
+saved = written
+package.loaded["hyprspoon.util"].focusHistory = {}
+package.loaded["hyprspoon.spaces"] = nil
+Spaces = require("hyprspoon.spaces")
+assert(package.loaded["hyprspoon.util"].focusHistory[1] == 11
+    and package.loaded["hyprspoon.util"].focusHistory[3] == 14,
+    "focusHistory restored on reload")
+
 print("Reload tests passed")

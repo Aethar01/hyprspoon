@@ -180,6 +180,7 @@ local M = {
     toggleOverview = Overview.toggle,
     toggleSwitcher = Switcher.toggle,
     switcherMove = Switcher.moveSelection,
+    isBusy = function() return S.dragState ~= nil or S.overviewOpen == true end,
     -- togglePin(): pin/unpin the focused window on its display; no arguments.
     -- A tile floats first (centred with tiling on). Unpinning keeps it floating.
     -- Works with tiling off; no focused window means no change.
@@ -943,6 +944,15 @@ function M:start(opts)
             -- Windows of a hidden app come back where they were: parked if
             -- their workspace has been left since.
             Spaces.place(win)
+            -- When initial startup/reload scan discovers windows via windowAllowed,
+            -- bring borders up immediately (10ms debounce) instead of waiting for
+            -- the 60ms retile coalesce delay.
+            if event == hs.window.filter.windowAllowed then
+                Border.sync()
+                if Util.focusHistory[1] == id and not win:isFullScreen() then
+                    Border.focused(win)
+                end
+            end
         end
         Groupbar.update()
         Discover.markDirty(win)

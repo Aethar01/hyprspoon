@@ -135,8 +135,14 @@ local saveTimer = nil
 
 local function saveNow()
     if saveTimer then saveTimer:stop() saveTimer = nil end
+    local focusSnap = {}
+    for i = 1, math.min(#(Util.focusHistory or {}), 20) do
+        local fid = math.tointeger(Util.focusHistory[i])
+        if fid then focusSnap[#focusSnap + 1] = fid end
+    end
     local out = { boot = Tree.bootTime, active = {}, under = {}, home = {}, of = {}, parked = {}, info = {},
-        pinned = {}, hiddenApps = {} }
+        pinned = {}, hiddenApps = {}, previous = previous, lastNumbered = lastNumbered,
+        focusHistory = focusSnap }
     for uuid, n in pairs(active) do out.active[uuid] = n end
     for uuid, n in pairs(under) do out.under[uuid] = n end
     for n, uuid in pairs(home) do out.home[tostring(n)] = uuid end
@@ -181,6 +187,14 @@ local function loadState()
     end
     for id in pairs(saved.pinned or {}) do pinned[tonumber(id)] = true end
     for pid in pairs(saved.hiddenApps or {}) do hiddenApps[tonumber(pid)] = true end
+    previous = tonumber(saved.previous)
+    lastNumbered = tonumber(saved.lastNumbered)
+    if type(saved.focusHistory) == "table" and Util.focusHistory and #Util.focusHistory == 0 then
+        for _, fid in ipairs(saved.focusHistory) do
+            local n = math.tointeger(fid)
+            if n then Util.focusHistory[#Util.focusHistory + 1] = n end
+        end
+    end
 end
 
 -- The primary display first, then the others left-to-right/top-to-bottom,
@@ -2095,7 +2109,7 @@ function M.stop()
     pendingUnhideFocus = nil
     if unhideWatcher then unhideWatcher:stop() unhideWatcher = nil end
     if ruleSwitchTimer then ruleSwitchTimer:stop() ruleSwitchTimer = nil end
-    if saveTimer then saveNow() end
+    if saveTimer or next(active) then saveNow() end
 end
 
 M.classifyHide = classifyHide
