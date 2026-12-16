@@ -201,10 +201,21 @@ typedef struct {
     AXObserverRef observer;
     AXUIElementRef appElement;
     uint32_t wids[MAX_WIDS_PER_APP];
+    AXUIElementRef winEls[MAX_WIDS_PER_APP];
     bool minimized[MAX_WIDS_PER_APP];
     bool fullScreen[MAX_WIDS_PER_APP];
     int widCount;
 } ObservedApp;
+
+static void *packRefcon(pid_t pid, uint32_t wid) {
+    return (void *)(uintptr_t)(((uint64_t)(uint32_t)pid << 32) | (uint64_t)wid);
+}
+
+static void unpackRefcon(void *refcon, pid_t *outPid, uint32_t *outWid) {
+    uint64_t packed = (uint64_t)(uintptr_t)refcon;
+    if (outPid) *outPid = (pid_t)(uint32_t)(packed >> 32);
+    if (outWid) *outWid = (uint32_t)(packed & 0xFFFFFFFFu);
+}
 
 static ObservedApp *gApps[MAX_APPS];
 static int gAppCount = 0;
@@ -395,6 +406,57 @@ static bool classifyWindow(AXUIElementRef win, uint32_t wid, bool *outMin, bool 
     return true;
 }
 
+static void attachWindowNotifs(pid_t pid, uint32_t wid, AXUIElementRef winEl) {
+    if (!winEl || !wid || pid <= 0) return;
+    CFRetain(winEl);
+    runOnObsThread(false, ^{
+        if (!atomic_load(&gRunning)) {
+            CFRelease(winEl);
+            return;
+        }
+        AXObserverRef obs = NULL;
+        os_unfair_lock_lock(&gAppsLock);
+        ObservedApp *a = findAppLocked(pid);
+        if (a && a->observer) {
+            obs = (AXObserverRef)CFRetain(a->observer);
+        }
+        os_unfair_lock_unlock(&gAppsLock);
+
+        if (obs) {
+            void *rc = packRefcon(pid, wid);
+            AXObserverAddNotification(obs, winEl, kAXUIElementDestroyedNotification, rc);
+            AXObserverAddNotification(obs, winEl, kAXTitleChangedNotification, rc);
+            AXObserverAddNotification(obs, winEl, kAXWindowMiniaturizedNotification, rc);
+            AXObserverAddNotification(obs, winEl, kAXWindowDeminiaturizedNotification, rc);
+            CFRelease(obs);
+        }
+        CFRelease(winEl);
+    });
+}
+
+static void detachWindowNotifs(pid_t pid, AXUIElementRef winEl) {
+    if (!winEl) return;
+    // Ownership of `winEl` is transferred to this block, which releases it on obs thread.
+    runOnObsThread(false, ^{
+        AXObserverRef obs = NULL;
+        os_unfair_lock_lock(&gAppsLock);
+        ObservedApp *a = findAppLocked(pid);
+        if (a && a->observer) {
+            obs = (AXObserverRef)CFRetain(a->observer);
+        }
+        os_unfair_lock_unlock(&gAppsLock);
+
+        if (obs) {
+            AXObserverRemoveNotification(obs, winEl, kAXUIElementDestroyedNotification);
+            AXObserverRemoveNotification(obs, winEl, kAXTitleChangedNotification);
+            AXObserverRemoveNotification(obs, winEl, kAXWindowMiniaturizedNotification);
+            AXObserverRemoveNotification(obs, winEl, kAXWindowDeminiaturizedNotification);
+            CFRelease(obs);
+        }
+        CFRelease(winEl);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Per-app window rescan & AX callback
 // ---------------------------------------------------------------------------
@@ -436,6 +498,7 @@ static void rescanPid(pid_t pid, bool emitInitial) {
         }
 
         uint32_t newWids[MAX_WIDS_PER_APP];
+        AXUIElementRef newEls[MAX_WIDS_PER_APP];
         bool newMin[MAX_WIDS_PER_APP];
         bool newFull[MAX_WIDS_PER_APP];
         int newCount = 0;
@@ -448,6 +511,7 @@ static void rescanPid(pid_t pid, bool emitInitial) {
             bool isMin = false, isFull = false;
             if (!classifyWindow(win, wid, &isMin, &isFull)) continue;
             newWids[newCount] = wid;
+            newEls[newCount] = (AXUIElementRef)CFRetain(win);
             newMin[newCount] = isMin;
             newFull[newCount] = isFull;
             newCount++;
@@ -455,16 +519,21 @@ static void rescanPid(pid_t pid, bool emitInitial) {
         CFRelease(list);
 
         uint32_t added[MAX_WIDS_PER_APP];
+        AXUIElementRef addedEls[MAX_WIDS_PER_APP];
         int addedCount = 0;
         uint32_t removed[MAX_WIDS_PER_APP];
+        AXUIElementRef removedEls[MAX_WIDS_PER_APP];
         int removedCount = 0;
 
         os_unfair_lock_lock(&gAppsLock);
         ObservedApp *cur = findAppLocked(pid);
         if (cur) {
+            // Keep track of old elements to release/detach.
             for (int i = 0; i < newCount; i++) {
                 if (findWidIndex(cur, newWids[i]) < 0) {
-                    added[addedCount++] = newWids[i];
+                    added[addedCount] = newWids[i];
+                    addedEls[addedCount] = (AXUIElementRef)CFRetain(newEls[i]);
+                    addedCount++;
                 }
             }
             for (int i = 0; i < cur->widCount; i++) {
@@ -472,21 +541,35 @@ static void rescanPid(pid_t pid, bool emitInitial) {
                 for (int j = 0; j < newCount; j++) {
                     if (newWids[j] == cur->wids[i]) { stillThere = true; break; }
                 }
-                if (!stillThere) removed[removedCount++] = cur->wids[i];
+                if (!stillThere) {
+                    removed[removedCount] = cur->wids[i];
+                    removedEls[removedCount] = cur->winEls[i]; // transfer ownership
+                    cur->winEls[i] = NULL;
+                    removedCount++;
+                } else if (cur->winEls[i]) {
+                    CFRelease(cur->winEls[i]);
+                    cur->winEls[i] = NULL;
+                }
             }
             cur->widCount = newCount;
             for (int i = 0; i < newCount; i++) {
                 cur->wids[i] = newWids[i];
+                cur->winEls[i] = newEls[i]; // transfer ownership
                 cur->minimized[i] = newMin[i];
                 cur->fullScreen[i] = newFull[i];
             }
+        } else {
+            for (int i = 0; i < newCount; i++) CFRelease(newEls[i]);
         }
         os_unfair_lock_unlock(&gAppsLock);
 
         for (int i = 0; i < addedCount; i++) {
+            attachWindowNotifs(pid, added[i], addedEls[i]);
+            CFRelease(addedEls[i]);
             emitLuaEvent(emitInitial ? "allowed" : "created", added[i], pid, nameCopy, gen);
         }
         for (int i = 0; i < removedCount; i++) {
+            if (removedEls[i]) detachWindowNotifs(pid, removedEls[i]);
             emitLuaEvent("destroyed", removed[i], pid, nameCopy, gen);
         }
         free(nameCopy);
@@ -539,7 +622,10 @@ static void queryFocusedWindowForPid(pid_t pid, uint64_t gen) {
 static void axCallback(AXObserverRef obs, AXUIElementRef element, CFStringRef notification, void *refcon) {
     (void)obs;
     if (!atomic_load(&gRunning)) return;
-    pid_t pid = (pid_t)(intptr_t)refcon;
+    pid_t pid = 0;
+    uint32_t refWid = 0;
+    unpackRefcon(refcon, &pid, &refWid);
+    if (pid <= 0) return;
     uint64_t gen = atomic_load(&gGeneration);
 
     dispatch_queue_t worker = NULL;
@@ -565,44 +651,55 @@ static void axCallback(AXObserverRef obs, AXUIElementRef element, CFStringRef no
             free(nameCopy);
             return;
         }
-        CGWindowID wid = 0;
-        if (elCopy) _AXUIElementGetWindow(elCopy, &wid);
+        CGWindowID wid = refWid;
+        if (!wid && elCopy) _AXUIElementGetWindow(elCopy, &wid);
 
         if (CFEqual(notifCopy, kAXWindowCreatedNotification)) {
             if (elCopy && wid) {
                 bool isMin = false, isFull = false;
                 if (classifyWindow(elCopy, wid, &isMin, &isFull)) {
+                    bool inserted = false;
                     os_unfair_lock_lock(&gAppsLock);
                     ObservedApp *cur = findAppLocked(pid);
                     if (cur && findWidIndex(cur, wid) < 0 && cur->widCount < MAX_WIDS_PER_APP) {
                         int idx = cur->widCount++;
                         cur->wids[idx] = wid;
+                        cur->winEls[idx] = (AXUIElementRef)CFRetain(elCopy);
                         cur->minimized[idx] = isMin;
                         cur->fullScreen[idx] = isFull;
+                        inserted = true;
                     }
                     os_unfair_lock_unlock(&gAppsLock);
-                    emitLuaEvent("created", wid, pid, nameCopy, gen);
+                    if (inserted) {
+                        attachWindowNotifs(pid, wid, elCopy);
+                        emitLuaEvent("created", wid, pid, nameCopy, gen);
+                    }
                 }
             }
         } else if (CFEqual(notifCopy, kAXUIElementDestroyedNotification)) {
             if (wid) {
                 bool had = false;
+                AXUIElementRef oldEl = NULL;
                 os_unfair_lock_lock(&gAppsLock);
                 ObservedApp *cur = findAppLocked(pid);
                 if (cur) {
                     int idx = findWidIndex(cur, wid);
                     if (idx >= 0) {
                         had = true;
+                        oldEl = cur->winEls[idx];
                         int last = --cur->widCount;
                         cur->wids[idx] = cur->wids[last];
+                        cur->winEls[idx] = cur->winEls[last];
+                        cur->winEls[last] = NULL;
                         cur->minimized[idx] = cur->minimized[last];
                         cur->fullScreen[idx] = cur->fullScreen[last];
                     }
                 }
                 os_unfair_lock_unlock(&gAppsLock);
+                if (oldEl) detachWindowNotifs(pid, oldEl);
                 if (had) emitLuaEvent("destroyed", wid, pid, nameCopy, gen);
             } else {
-                // Element already invalidated before we could read wid: rescan this PID.
+                // App-level destroy without wid: rescan this PID immediately.
                 rescanPid(pid, false);
             }
         } else if (CFEqual(notifCopy, kAXFocusedWindowChangedNotification)) {
@@ -710,24 +807,45 @@ static void attachApp(NSRunningApplication *app, bool scanWindows) {
             kAXWindowMovedNotification,
             kAXWindowResizedNotification,
         };
+        void *appRC = packRefcon(pid, 0);
         for (size_t i = 0; i < sizeof(notifs) / sizeof(notifs[0]); i++) {
-            AXObserverAddNotification(obs, appEl, notifs[i], (void *)(intptr_t)pid);
+            AXObserverAddNotification(obs, appEl, notifs[i], appRC);
         }
         CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), kCFRunLoopCommonModes);
 
         bool stored = false;
+        uint32_t existingWids[MAX_WIDS_PER_APP];
+        AXUIElementRef existingEls[MAX_WIDS_PER_APP];
+        int existingCount = 0;
         os_unfair_lock_lock(&gAppsLock);
         ObservedApp *a = findAppLocked(pid);
         if (a && !a->observer) {
             a->observer = obs;
             a->appElement = appEl;
             stored = true;
+            for (int i = 0; i < a->widCount; i++) {
+                if (a->winEls[i]) {
+                    existingWids[existingCount] = a->wids[i];
+                    existingEls[existingCount] = (AXUIElementRef)CFRetain(a->winEls[i]);
+                    existingCount++;
+                }
+            }
         }
         os_unfair_lock_unlock(&gAppsLock);
         if (!stored) {
             CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), kCFRunLoopCommonModes);
             CFRelease(obs);
             CFRelease(appEl);
+        } else {
+            // Attach per-window notifications for any windows discovered before observer attached.
+            for (int i = 0; i < existingCount; i++) {
+                void *wrc = packRefcon(pid, existingWids[i]);
+                AXObserverAddNotification(obs, existingEls[i], kAXUIElementDestroyedNotification, wrc);
+                AXObserverAddNotification(obs, existingEls[i], kAXTitleChangedNotification, wrc);
+                AXObserverAddNotification(obs, existingEls[i], kAXWindowMiniaturizedNotification, wrc);
+                AXObserverAddNotification(obs, existingEls[i], kAXWindowDeminiaturizedNotification, wrc);
+                CFRelease(existingEls[i]);
+            }
         }
     });
 
@@ -759,6 +877,9 @@ static void detachApp(pid_t pid, bool emitDestroyed) {
     AXObserverRef obs = removed->observer;
     AXUIElementRef appEl = removed->appElement;
     dispatch_queue_t worker = removed->worker;
+    for (int i = 0; i < removed->widCount; i++) {
+        if (removed->winEls[i]) CFRelease(removed->winEls[i]);
+    }
     free(removed);
 
     if (obs || appEl) {
@@ -893,6 +1014,9 @@ static void stopObserver(void) {
     }
 
     for (int i = 0; i < n; i++) {
+        for (int j = 0; j < toFree[i]->widCount; j++) {
+            if (toFree[i]->winEls[j]) CFRelease(toFree[i]->winEls[j]);
+        }
         if (toFree[i]->worker) dispatch_release(toFree[i]->worker);
         free(toFree[i]);
     }

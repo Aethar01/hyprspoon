@@ -753,8 +753,14 @@ function M:start(opts)
             end
             if win then
                 if visibilityChanged then
-                    -- Native merges need no AX destroy or frame change.
+                    -- Native merges need no AX destroy or frame change, and a
+                    -- closing window fires SL_EVENT_WINDOW_HIDE immediately —
+                    -- prompt nativeObserver to verify/reconcile this PID now.
                     Discover.markDirty(win)
+                    if filter and filter.rescan then
+                        local pid = (Util.pidByID and Util.pidByID[id]) or (win.pid and win:pid())
+                        if pid then filter:rescan(pid) end
+                    end
                 else
                     onWindowMoved(win)
                 end
