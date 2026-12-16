@@ -133,7 +133,7 @@ local function stripLeaf(leaf)
     end
     return { windowID = leaf.windowID, pseudo = leaf.pseudo, members = copyList(leaf.members),
         kind = leaf.kind, tabs = tabs, columnWidth = leaf.columnWidth, fullWidth = leaf.fullWidth,
-        windowHeight = leaf.windowHeight,
+        fullScreen = leaf.fullScreen, windowHeight = leaf.windowHeight,
         solo = leaf.solo and { width = leaf.solo.width, full = leaf.solo.full } or nil }
 end
 
@@ -795,9 +795,15 @@ end
 
 -- Whether a window is filling its whole display (no ring around it).
 local function filling(windowID)
-    if not S.tilingEnabled or next(S.filled) == nil or S.autoFloat[windowID] then return false end
-    local _, key = findLeafByID(windowID)
-    return key ~= nil and S.filled[key] == true and S.maximized[key] == windowID
+    if not S.tilingEnabled or S.autoFloat[windowID] then return false end
+    local leaf, key = findLeafByID(windowID)
+    if not key then return false end
+    if S.filled and S.filled[key] == true and S.maximized[key] == windowID then return true end
+    if leaf and leaf.fullScreen and leaf.windowID == windowID then
+        local Scroll = package.loaded["hyprspoon.scroll"]
+        if Scroll and Scroll.isFilling then return Scroll.isFilling(windowID) end
+    end
+    return false
 end
 
 -- ---------------------------------------------------------------------------

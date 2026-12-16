@@ -174,6 +174,9 @@ local M = {
     expandColumn = Actions.expandColumn,
     focusColumnEnd = Actions.focusColumnEnd,
     moveColumnToEnd = Actions.moveColumnToEnd,
+    focusColumn = Actions.focusColumn,
+    moveColumnToIndex = Actions.moveColumnToIndex,
+    resetWindowHeight = Actions.resetWindowHeight,
     toggleFullScreen = Actions.toggleFullScreen,
     toggleMaximize = Actions.toggleMaximize,
     toggleFill = Actions.toggleFill,
@@ -216,7 +219,8 @@ local function hotkeyActions()
         "toggleWorkspaceTiling", "toggleFloat", "togglePin", "focusFloat", "toggleSplit", "balance",
         "rotate", "mirror", "cycleLayout", "toggleOverview", "toggleSwitcher", "gotoPreviousWorkspace", "togglePseudo",
         "toggleGroup", "groupNext", "groupPrev", "moveOutOfGroup", "consumeIntoColumn",
-        "expelFromColumn", "centerColumn", "centerVisibleColumns", "expandColumn" }) do
+        "expelFromColumn", "centerColumn", "centerVisibleColumns", "expandColumn",
+        "resetWindowHeight" }) do
         actions[name] = M[name]
     end
     -- Scrolling columns (`scrolling`); nothing elsewhere.
@@ -230,6 +234,10 @@ local function hotkeyActions()
     actions.focusColumnLast = function() M.focusColumnEnd(true) end
     actions.moveColumnToFirst = function() M.moveColumnToEnd(false) end
     actions.moveColumnToLast = function() M.moveColumnToEnd(true) end
+    for i = 1, 9 do
+        actions["focusColumn" .. i] = function() M.focusColumn(i) end
+        actions["moveColumnToIndex" .. i] = function() M.moveColumnToIndex(i) end
+    end
     for suffix, dir in pairs(DIRECTIONS) do
         actions["focus" .. suffix] = function() M.focus(dir) end
         actions["swap" .. suffix] = function() M.swap(dir) end
@@ -726,6 +734,10 @@ function M:start(opts)
         -- A parked window that its app moved back into view.
         if id and Spaces.isHidden(id) then
             if now > S.settleUntil then Spaces.place(win, true) end
+            return
+        end
+        if id and Scroll.isAway(id) then
+            if now > S.settleUntil and Scroll.repark then Scroll.repark(win) end
             return
         end
         -- Our own layout moves echo back here; only other moves (e.g. to

@@ -79,11 +79,13 @@ end
 function M.toggleMaximize(fill)
     fill = fill == true
     local win = Focus.currentWindow()
-    -- A filled scrolling window unmaximizes via Layout.toggleMaximized first;
-    -- otherwise a column goes full width (niri's maximize-column).
-    local _, _, key = win and Layout.locate(win)
-    local filled = key and S.filled and S.filled[key]
-    if not fill and not filled and Scroll.toggleFullWidth(win) then return end
+    -- In scrolling workspaces, both fill (fullscreen-window) and maximize
+    -- (maximize-column) live inside the strip rather than as a workspace overlay.
+    if fill then
+        if Scroll.toggleFullScreen(win) then return end
+    else
+        if Scroll.toggleFullWidth(win) then return end
+    end
     if not win or Layout.toggleMaximized(win, fill) then return end
 
     local id, screen = win:id(), win:screen()
@@ -506,6 +508,21 @@ end
 -- Move the focused column first, or with `last` last.
 function M.moveColumnToEnd(last)
     Scroll.moveToEnd(Focus.currentWindow(), last == true)
+end
+
+-- Focus column `index` (1-indexed).
+function M.focusColumn(index)
+    Scroll.focusColumn(Focus.currentWindow(), index)
+end
+
+-- Move the focused column to 1-indexed position `index`.
+function M.moveColumnToIndex(index)
+    Scroll.moveColumnToIndex(Focus.currentWindow(), index)
+end
+
+-- Reset the focused window's custom height in its column back to auto.
+function M.resetWindowHeight()
+    Scroll.resetWindowHeight(Focus.currentWindow())
 end
 
 function M.swapMaster()

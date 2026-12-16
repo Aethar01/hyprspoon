@@ -49,8 +49,8 @@ local function noteFocus(win)
     Util.winByID[id] = Util.winByID[id] or win
     if not Util.pidByID[id] and win.pid then Util.pidByID[id] = win:pid() end
     S.ffmFocusedID = id
-    Border.focused(win)
     Layout.focused(id)
+    Border.focused(win)
     Hooks.fire("focus")
 end
 

@@ -562,3 +562,25 @@ test("an unknown native switch creates a set and hands the ring over in the same
     assert(current.rect.x == rect.x and current.rect.w == rect.w)
     assert(wins[3].moves == 0 and wins[1].moves == otherMoves, "a switch places no windows")
 end)
+
+test("unhiding windows keep their tree position and fullscreen state across partial passes", function()
+    local Spaces = package.loaded["hyprspoon.spaces"]
+    local unhiding = {}
+    Spaces.isUnhiding = function(id) return unhiding[id] == true end
+    pass({ A = { 1, 2 } })
+    S.trees.ws1.a.fullScreen = true
+    S.trees.ws1.a.columnWidth = 0.7
+    -- Window 1's app is still unhiding asynchronously while window 2 is already visible.
+    unhiding[1] = true
+    pass({ A = { 2 } })
+    assert(S.trees.ws1.a and S.trees.ws1.a.windowID == 1 and S.trees.ws1.b.windowID == 2,
+        "column order preserved while window 1 is unhiding")
+    assert(S.trees.ws1.a.fullScreen == true and S.trees.ws1.a.columnWidth == 0.7,
+        "fullscreen and columnWidth preserved while unhiding")
+    -- Once window 1 finishes unhiding, it remains in place with fullscreen intact.
+    unhiding[1] = nil
+    pass({ A = { 1, 2 } })
+    assert(S.trees.ws1.a.windowID == 1 and S.trees.ws1.b.windowID == 2, "order stays 1,2 after unhide completes")
+    assert(S.trees.ws1.a.fullScreen == true and S.trees.ws1.a.columnWidth == 0.7, "metadata intact after unhide")
+    Spaces.isUnhiding = nil
+end)

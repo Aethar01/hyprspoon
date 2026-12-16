@@ -652,8 +652,9 @@ check the chords you choose.
 | Option+W | Close the window | `closeWindow` |
 
 With [`scrolling`](#scrolling-columns-scrolling), these act on its
-columns (and do nothing elsewhere); focus, move, resize and Option+Shift+F
-act on columns too:
+columns (and do nothing elsewhere); focus, move, resize, Option+F (full
+screen on the strip, staying full screen when scrolling to neighbouring
+columns) and Option+Shift+F (full width inside the gaps) act on columns too:
 
 | Keys | Action | Name |
 |---|---|---|
@@ -665,6 +666,8 @@ act on columns too:
 | Option+scroll | Scroll the columns: two fingers pan them and settle on one; a mouse wheel goes a column a step (`scrolling.wheel`) | |
 | (unbound) | Next / previous width preset | `cycleColumnWidth`, `cycleColumnWidthBack` |
 | (unbound) | The next column's first window into this one; this window out into its own | `consumeIntoColumn`, `expelFromColumn` |
+| (unbound) | Reset the focused window's custom height in a stacked column back to auto | `resetWindowHeight` |
+| (unbound) | Focus column 1…9 / move the focused column to position 1…9 | `focusColumn1`…`9`, `moveColumnToIndex1`…`9` |
 
 ### Characters and shortcuts each keymap takes over
 

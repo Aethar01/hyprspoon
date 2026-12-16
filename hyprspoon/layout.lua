@@ -384,6 +384,24 @@ local function reconcileTree(key, windows)
         end
     end
 
+    -- Windows whose app was just unhidden by hybrid workspace hiding reappear
+    -- asynchronously (~50-100ms): keep their leaves in the tree (preserving
+    -- column order, widths, and fullscreen state) until they arrive or expire.
+    for _, leaf in ipairs(Tree.leaves(previous)) do
+        local id = leaf.windowID
+        if not valid[id] and not waiting[id] and not away(id) and not S.autoFloat[id]
+           and Spaces.isUnhiding and Spaces.isUnhiding(id) then
+            waiting[id] = true
+            signatures[key] = nil
+            if not waitTimer then
+                waitTimer = hs.timer.doAfter(0.65, function()
+                    waitTimer = nil
+                    M.tileNow(true)
+                end)
+            end
+        end
+    end
+
     -- Members other than the shown one found on show: the kind decides
     -- (see Tree.registerKind). Ones it lets go are tiled as new windows.
     -- Strays (torn-off tabs) are let go: they don't join a focused group.

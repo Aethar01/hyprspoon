@@ -235,10 +235,14 @@ local function activateChoice(choice)
     end
 
     if choice.workspace and Spaces.isHidden and Spaces.isHidden(wid) then
+        S.spaceFocusWin = win
         Spaces.gotoWorkspace(choice.workspace)
+        if Util.warpToWindow then Util.warpToWindow(win) end
+        return
     end
     Util.focusWindow(win, true)
     Focus.noteFocus(win)
+    if Util.warpToWindow then Util.warpToWindow(win) end
 end
 
 function M.toggle()

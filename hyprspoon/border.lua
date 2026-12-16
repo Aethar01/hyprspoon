@@ -156,7 +156,7 @@ function M.focused(win)
     if not native then return end
     unfocusCheck:stop()
     local id = win and win:id()
-    if not id or Spaces.isHidden(id) or Scroll.isAway(id) then
+    if not id or Spaces.isHidden(id) or (Scroll.isAway(id) and not (Scroll.isComing and Scroll.isComing(id))) then
         M.hide()
         return
     end
