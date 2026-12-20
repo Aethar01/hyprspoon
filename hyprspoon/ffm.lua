@@ -23,6 +23,9 @@ local Scroll = require("hyprspoon.scroll")
 -- The window the pointer is waiting to focus; one reusable delayed timer
 -- (restarted on each crossing) rather than a new timer per crossing.
 local ffmPending = nil
+-- Edge zone ("ws<n>:left" | "ws<n>:right") already triggered without the
+-- pointer leaving it, so resting on a screen edge never chains through columns.
+local edgeTriggered = nil
 
 -- Set while the screen is locked: the pointer still moves under the lock
 -- screen, and focusing windows behind it leaves our record of focus wrong.
@@ -105,6 +108,21 @@ local function ffmFocusPending()
     ffmPending = nil
     if not entry or S.dragState or S.barDragging or S.overviewOpen or locked then return end
     local point = hs.mouse.absolutePosition()
+    -- Screen edge of a full-screen scrolling column: focus that side's next column.
+    if entry.edge then
+        if overPopup(point, nil) then
+            edgeTriggered = nil
+            if hover then hover.forget() end
+            return
+        end
+        if not Util.pointInFrame(point, entry.edge.frame) then return end
+        local curEdge = Focus.snapshotEdgeAt and Focus.snapshotEdgeAt(point)
+        if not curEdge or curEdge.edgeKey ~= entry.edge.edgeKey then return end
+        edgeTriggered = entry.edge.edgeKey
+        S.intent = nil
+        Scroll.focusEdge(entry.edge.key, entry.edge.side)
+        return
+    end
     -- Over no window: a display with nothing on it takes focus, unless a
     -- menu bar dropdown or popup is open under the pointer.
     if entry.nothing then
@@ -150,6 +168,18 @@ local function onPointer(point, resolved, hasResolved)
         unlock()
     end
 
+    local edge = Focus.snapshotEdgeAt and Focus.snapshotEdgeAt(point) or nil
+    if edge then
+        overNothing = false
+        S.ffmLastWindow = nil
+        if edgeTriggered ~= edge.edgeKey then
+            ffmPending = { edge = edge }
+            S.running.ffmTimer:start()
+        end
+        return
+    end
+    edgeTriggered = nil
+
     local entry = hasResolved and resolved or Focus.snapshotEntryAt(point)
     S.ffmLastWindow = entry
     if entry then
@@ -159,6 +189,8 @@ local function onPointer(point, resolved, hasResolved)
             -- windows doesn't flicker focus through each of them.
             ffmPending = entry
             S.running.ffmTimer:start()
+        else
+            ffmPending = nil
         end
     elseif not overNothing then
         overNothing = true
@@ -183,6 +215,13 @@ local function onMouseMoved(event)
     -- Fast path: still inside the same window (no accessibility calls).
     local entry, hasResolved = nil, false
     if not locked and S.ffmSnapshot then
+        local edge = Focus.snapshotEdgeAt and Focus.snapshotEdgeAt(point) or nil
+        if edge then
+            if edgeTriggered == edge.edgeKey then return false end
+            onPointer(point, nil, false)
+            return false
+        end
+        edgeTriggered = nil
         entry = Focus.snapshotEntryAt(point)
         hasResolved = true
         if entry and entry == S.ffmLastWindow then return false end
@@ -195,7 +234,7 @@ end
 
 -- The snapshot Focus just built, for hyprspoon.native.hover to look windows up in.
 -- Not while locked: every movement must reach onPointer then.
-local function snapshotBuilt(entries, unmanaged)
+local function snapshotBuilt(entries, unmanaged, edges)
     if not hover or locked then return end
     local list = {}
     for i, entry in ipairs(entries) do
@@ -209,7 +248,12 @@ local function snapshotBuilt(entries, unmanaged)
     end
     local frames = {}
     for i, f in ipairs(unmanaged or {}) do frames[i] = { x = f.x, y = f.y, w = f.w, h = f.h } end
-    hover.snapshot(list, frames, Util.FFM_SNAPSHOT_TTL)
+    local edgeFrames = {}
+    for i, e in ipairs(edges or {}) do
+        local f = e.frame
+        edgeFrames[i] = { x = f.x, y = f.y, w = f.w, h = f.h }
+    end
+    hover.snapshot(list, frames, Util.FFM_SNAPSHOT_TTL, edgeFrames)
 end
 
 -- The snapshot is out of date.
@@ -243,6 +287,7 @@ local function onSessionEvent(event)
         locked = true
         snapshotDropped()
         ffmPending = nil
+        edgeTriggered = nil
         stopResync()
         if S.dragState then
             local Mouse = package.loaded["hyprspoon.mouse"]
@@ -258,6 +303,7 @@ end
 -- Forgets the window waiting for the hover timer (reload, shutdown).
 local function stop()
     ffmPending = nil
+    edgeTriggered = nil
     overNothing = false
     locked = false
     stopResync()

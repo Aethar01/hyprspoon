@@ -50,6 +50,7 @@ local snapshot, snapshotPending, snapshotQueued, stopped = nil, false, false, fa
 local BSP_DIRTY_FOR = 3
 local BSP_APP_CACHE_TTL = 0.1
 local repairBackoff = {}
+local unhidUntil = {} -- pid -> until when stale "other" snapshot states are ignored after app:unhide()
 local generation = 0
 S.nativeBackground = {}
 
@@ -82,6 +83,18 @@ local function evictFromAppCache(cached, id)
             if cached.shown[i].id == id then table.remove(cached.shown, i) end
         end
     end
+end
+
+local function noteUnhidden(pid)
+    if not pid then return end
+    local now = hs and hs.timer and hs.timer.secondsSinceEpoch and hs.timer.secondsSinceEpoch() or 0
+    unhidUntil[pid] = now + 0.5
+    if snapshot and snapshot[pid] then
+        for id, state in pairs(snapshot[pid]) do
+            if state == "other" then snapshot[pid][id] = nil end
+        end
+    end
+    appCache[pid] = nil
 end
 
 local function forget(id)
@@ -264,6 +277,8 @@ local function withRecentlyChangedApps(windows)
         local app = hs.application.applicationForPID(pid)
         if app and not ignored[app:name()] then
             local states = snapshot and (snapshot[pid] or {})
+            local justUnhid = unhidUntil[pid] ~= nil and now < unhidUntil[pid]
+            if unhidUntil[pid] and not justUnhid then unhidUntil[pid] = nil end
             local signature = stateSignature(states)
             local cached = appCache[pid]
             local missingFromCache = false
@@ -352,7 +367,8 @@ local function withRecentlyChangedApps(windows)
             for _, win in ipairs(cached.wins) do
                 local id = win:id()
                 if id and not seen[id] and (not states or states[id] == "shown"
-                   or states[id] == "unknown" or background[id]) then
+                   or states[id] == "unknown" or background[id]
+                   or (justUnhid and states[id] == "other")) then
                     out[#out + 1], seen[id] = win, true
                 end
             end
@@ -361,6 +377,7 @@ local function withRecentlyChangedApps(windows)
                 if id and not seen[id] then
                     local st = states and states[id]
                     if not states or st == "shown" or st == "unknown" or background[id]
+                       or (justUnhid and st == "other")
                        or (st == nil and aliveID(id)) then
                         out[#out + 1], seen[id] = win, true
                     end
@@ -660,6 +677,7 @@ local function stop()
     eventWindows = {}
     appCache = {}
     repairBackoff = {}
+    unhidUntil = {}
     for k in pairs(nativeWindows) do nativeWindows[k] = nil end
     S.nativeBackground = {}
     S.nativeShown = {}
@@ -772,6 +790,7 @@ M.stop = stop
 M.layoutChecks = layoutChecks
 M.cancelLayoutCheck = cancelLayoutCheck
 M.markDirty = markDirty
+M.noteUnhidden = noteUnhidden
 M.forget = forget
 M.windowInfoFor = windowInfoFor
 M.windowsByScreen = windowsByScreen

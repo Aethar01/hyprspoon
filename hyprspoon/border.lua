@@ -151,12 +151,15 @@ local unfocusCheck = hs.timer.delayed.new(0.05, function()
     if not win or win:id() ~= id then M.hide() end
 end)
 
--- Focus went to `win`, or we asked for it.
+-- Focus went to `win`, or we asked for it. A scrolled-away window is about
+-- to be revealed (and `onShow()` already withholds its ring while away), so
+-- keep it active rather than clearing focus while captureRetile is still in
+-- flight.
 function M.focused(win)
     if not native then return end
     unfocusCheck:stop()
     local id = win and win:id()
-    if not id or Spaces.isHidden(id) or Scroll.isAway(id) then
+    if not id or Spaces.isHidden(id) then
         M.hide()
         return
     end

@@ -626,5 +626,84 @@ for _, m in ipairs(moves) do
     assert(m.duration == 0 and m.rect.x == 999 and m.rect.y == 799, "parked at once")
 end
 S.instantLayout = nil
+screens[2] = nil
+
+-- Screen-edge trigger zones for full-screen / full-width scrolling columns.
+do
+    local fresh = {}
+    for id = 1, 3 do fresh[id] = { L(id) } end
+    S.trees.ws1 = Scroll.build(fresh)
+    S.maximized, S.filled = {}, {}
+    local warped = 0
+    local prevWarp = Util.warpToWindow
+    Util.warpToWindow = function() warped = warped + 1 end
+
+    -- Half-width columns (not full width): no edge zones.
+    focus(1)
+    assert(#Scroll.edgeZones() == 0, "half-width columns produce no edge zones")
+
+    -- Full-width column 1 (toggleFullWidth): right edge only.
+    Scroll.toggleFullWidth(byID[1])
+    arrange()
+    local zones = Scroll.edgeZones()
+    assert(#zones == 1 and zones[1].side == "right" and zones[1].key == "ws1",
+        "full-width first column exposes right edge only")
+    focused = {}
+    assert(Scroll.focusEdge("ws1", "right") == true, "focusEdge right focuses next column")
+    assert(focused[1] == 2 and warped == 0, "focusEdge focuses col 2 without warping cursor")
+    arrange()
+
+    -- Column 2 with columnWidth = 1 (preset 1.0): both left and right edges.
+    leaves()[2].columnWidth = 1
+    focus(2)
+    zones = Scroll.edgeZones()
+    assert(#zones == 2 and zones[1].side == "left" and zones[2].side == "right",
+        "middle full-width column exposes left and right edges")
+    assert(Scroll.focusEdge("ws1", "left") == true and focused[#focused] == 1, "focusEdge left focuses col 1")
+    arrange()
+
+    -- Last column full width: left edge only.
+    leaves()[3].columnWidth = 1
+    focus(3)
+    zones = Scroll.edgeZones()
+    assert(#zones == 1 and zones[1].side == "left", "last full-width column exposes left edge only")
+    assert(Scroll.focusEdge("ws1", "right") == false, "no column to the right of last column")
+
+    -- With peek > gap, adjacent columns hang in view (not away), so no edge zones.
+    S.cfg.scrolling.peek = 50
+    focus(2)
+    assert(#Scroll.edgeZones() == 0, "peek shows neighbours directly, so no edge zones")
+    S.cfg.scrolling.peek = nil
+
+    -- Filled window (toggleFill) exposes edges even if column width < 1, and clears fill on edge focus.
+    leaves()[1].fullWidth, leaves()[2].columnWidth, leaves()[3].columnWidth = nil, nil, nil
+    focus(2)
+    S.maximized.ws1, S.filled.ws1 = 2, true
+    zones = Scroll.edgeZones()
+    assert(#zones == 2, "filled window exposes both edges")
+    assert(Scroll.focusEdge("ws1", "right") == true and focused[#focused] == 3, "focusEdge exits fill to col 3")
+    assert(S.maximized.ws1 == nil and S.filled.ws1 == nil, "focusEdge clears maximized/filled state")
+
+    Util.warpToWindow = prevWarp
+end
+
+-- Expelling a window from a full-width column anchors the view to the source
+-- column and scrolls just enough to show the expelled column (keeping the
+-- source column partially visible on the left, not empty space on the right).
+do
+    S.trees.ws1 = Scroll.build({ { L(1), L(2), width = 1 } })
+    leaves()[2].solo = { width = 0.5 }
+    focus(2)
+    assert(Scroll.signature("ws1") == "|scroll 0", "stacked full-width column starts at offset 0")
+    Scroll.consumeOrExpel(byID[2], "right")
+    arrange()
+    assert(shape(S.trees.ws1) == "1,2", "expelled into its own column to the right")
+    -- Area 980, gap 10: col 1 = 980 (start 0), col 2 = 485 (start 990).
+    -- Minimal scroll to show col 2 is 990 + 485 - 980 = 495 (col 1 hanging left, col 2 on right).
+    assert(Scroll.signature("ws1") == "|scroll 495",
+        "expel scrolls just enough to reveal expelled column, got " .. Scroll.signature("ws1"))
+    assert(rectOf(1) and rectOf(1).x == 10 - 495 and rectOf(2) and rectOf(2).x == 10 + 990 - 495,
+        "source column stays half-visible on left while expelled column fills right")
+end
 
 print("Scroll tests passed")

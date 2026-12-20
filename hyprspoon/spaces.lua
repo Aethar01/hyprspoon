@@ -91,6 +91,7 @@ local pinned = {} -- window id -> true for a window pinned to every workspace of
 local under = {}  -- screen UUID -> numbered workspace beneath the named one it shows
 local hiddenApps = {} -- pid -> true for apps hidden by hybrid workspace hiding
 local unhidingPids = {} -- pid -> timestamp when sync() requested app:unhide()
+local recentlyUnhid = {} -- pid -> timestamp when windowVisible cleared unhidingPids
 local pendingUnhideFocus = nil -- { ws = n, warp = bool, at = ts } while waiting on async unhide
 local unhideWatcher = nil
 
@@ -722,17 +723,28 @@ local function sync(force, keepScratchpads)
     -- Step A: Unhide apps that now have visible windows BEFORE unparking/tiling.
     local unhidAny = false
     local nowUnhide = hs.timer.secondsSinceEpoch()
+    local Scroll = package.loaded["hyprspoon.scroll"]
     for pid in pairs(hiddenApps) do
         if not desiredHidePIDs[pid] then
             if setAppHidden(pid, false) then
                 unhidingPids[pid] = nowUnhide
+                recentlyUnhid[pid] = nil
             end
             hiddenApps[pid] = nil
             unhidAny = true
+            if Discover.noteUnhidden then Discover.noteUnhidden(pid) end
+            if Scroll and Scroll.onUnhide then
+                for id in pairs(of) do
+                    if (Util.pidByID and Util.pidByID[id]) == pid then Scroll.onUnhide(id) end
+                end
+            end
         end
     end
     for pid, at in pairs(unhidingPids) do
         if nowUnhide - at > 0.6 then unhidingPids[pid] = nil end
+    end
+    for pid, at in pairs(recentlyUnhid) do
+        if nowUnhide - at > 0.6 then recentlyUnhid[pid] = nil end
     end
     if unhidAny then
         -- Refresh managed cache since unhidden apps rejoin window lists.
@@ -998,19 +1010,45 @@ end
 -- belongs to an app we just unhid for a currently shown workspace so the
 -- caller can snap-tile it immediately beneath the workspace slide overlay
 -- (instead of waiting for BSP_RETILE_DELAY or starting a second Slide.retile).
+-- Whether window `id`'s app is mid-unhide after a hybrid workspace switch.
+function M.isUnhiding(id)
+    if not id or next(unhidingPids) == nil then return false end
+    local pid = Util.pidByID and Util.pidByID[id]
+    local at = pid and unhidingPids[pid]
+    if not at then return false end
+    if hs.timer.secondsSinceEpoch() - at > 0.6 then
+        unhidingPids[pid] = nil
+        return false
+    end
+    return true
+end
+
+-- Called from init.lua when `windowVisible` arrives. Returns true if `win`
+-- belongs to an app we just unhid for a currently shown workspace so the
+-- caller can snap-tile it immediately beneath the workspace slide overlay
+-- (instead of waiting for BSP_RETILE_DELAY or starting a second Slide.retile).
 function M.consumeUnhiding(win)
     local id = win and win:id()
     local pid = (id and Util.pidByID and Util.pidByID[id]) or (win and win.pid and win:pid())
     if not (id and pid) then return false end
-    local at = unhidingPids[pid]
-    if not at then return false end
     local now = hs.timer.secondsSinceEpoch()
-    if now - at > 0.6 then
+    local at = unhidingPids[pid]
+    if at then
         unhidingPids[pid] = nil
-        return false
+        if now - at > 0.6 then return false end
+        recentlyUnhid[pid] = now
+    else
+        local recent = recentlyUnhid[pid]
+        if not recent or now - recent > 0.15 then return false end
     end
+    if Discover.noteUnhidden then Discover.noteUnhidden(pid) end
     local n = of[id]
     if not (n and shown[n] and not groupHidden(id)) then return false end
+    -- macOS clamps off-screen or hanging scrolling columns back onto the
+    -- display on app:unhide(); drop cached applied/signature state so the
+    -- instant post-unhide tile pass snaps this window back under the slide.
+    S.applied[id] = nil
+    if Layout.invalidate then Layout.invalidate("ws" .. tostring(n)) end
     if pendingUnhideFocus and pendingUnhideFocus.ws == n and (now - pendingUnhideFocus.at) <= 0.6 then
         local warp = pendingUnhideFocus.warp
         pendingUnhideFocus = nil
@@ -2106,6 +2144,7 @@ function M.stop()
     lastScreenSig = nil
     S.spaceFocusWin = nil
     unhidingPids = {}
+    recentlyUnhid = {}
     pendingUnhideFocus = nil
     if unhideWatcher then unhideWatcher:stop() unhideWatcher = nil end
     if ruleSwitchTimer then ruleSwitchTimer:stop() ruleSwitchTimer = nil end

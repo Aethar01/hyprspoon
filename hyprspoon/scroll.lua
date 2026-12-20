@@ -548,7 +548,7 @@ function M.arrange(key, tree, area, screen, byID, full)
 
     -- Moves the windows there, easing over `d` seconds.
     local function place(d)
-        local seen, came = {}, false
+        local seen, came, focusedCame = {}, false, false
         for _, t in ipairs(tiles) do
             local leaf, id, rect = t.leaf, t.id, t.rect
             seen[id] = true
@@ -559,6 +559,7 @@ function M.arrange(key, tree, area, screen, byID, full)
                     cancelPark(a)
                     away[id] = nil
                     came = true
+                    if id == S.ffmFocusedID or id == focusID then focusedCame = true end
                     local edge = M.edgeRect(rect, a.side, sf)
                     if d > 0 and not overlapsAny(edge, others) then opts.dx = edge.x - rect.x end
                 end
@@ -575,7 +576,12 @@ function M.arrange(key, tree, area, screen, byID, full)
                 away[id] = nil
             end
         end
-        if came then Border.sync() end
+        if came then
+            Border.sync()
+            if focusedCame and S.ffmFocusedID and byID[S.ffmFocusedID] and Border.focused then
+                Border.focused(byID[S.ffmFocusedID])
+            end
+        end
     end
 
     -- With experimental.captureRetile, pictures of the columns scroll
@@ -652,6 +658,13 @@ end
 -- Whether window `id` is scrolled out of sight (or on its way out).
 function M.isAway(id)
     return away[id] ~= nil
+end
+
+-- A hybrid-hidden app just unhid: macOS can clamp offscreen scrolled-away
+-- windows to top-left on unhide, so allow the next arrange pass to re-park it.
+function M.onUnhide(id)
+    local a = id and away[id]
+    if a then a.parked = false end
 end
 
 -- The display a window scrolled out of sight belongs on, whatever its
@@ -745,15 +758,23 @@ commit = function(key, cols)
     Layout.tileNow(false, Tree.keyUUID(key))
 end
 
-local function focusLeaf(key, leaf)
+local function focusLeaf(key, leaf, noWarp)
     local win = leaf and Util.winByID[leaf.windowID]
     if not win then return false end
     local view = views[key]
-    if view then view.focusID = leaf.windowID end
+    if view then
+        view.focusID = leaf.windowID
+        view.pointer = nil
+    end
+    if S.maximized and S.maximized[key] and S.maximized[key] ~= leaf.windowID then
+        S.maximized[key] = nil
+        if S.filled then S.filled[key] = nil end
+        Border.sync()
+    end
     Border.focusing(win)
     Layout.tileNow(false, Tree.keyUUID(key))
     Focus.focus(win)
-    Util.warpToWindow(win)
+    if not noWarp then Util.warpToWindow(win) end
     return true
 end
 
@@ -875,6 +896,13 @@ function M.consumeOrExpel(win, direction)
     if #col > 1 then
         table.remove(col, wi)
         table.insert(cols, direction == "left" and ci or ci + 1, leaving(leaf, col))
+        -- Keep the viewport anchored to the column it left so M.viewport
+        -- scrolls just enough to bring the expelled column into view instead
+        -- of snapping the expelled column to the left edge with empty space.
+        local view = views[key]
+        if view and view.active == leaf.windowID and col[1] then
+            view.active = col[1].windowID
+        end
     else
         local target = cols[ci + STEP[direction]]
         if not target then return atEnd() end
@@ -908,6 +936,10 @@ function M.expel(win)
     if not key or #cols[ci] < 2 then return end
     table.remove(cols[ci], wi)
     table.insert(cols, ci + 1, leaving(leaf, cols[ci]))
+    local view = views[key]
+    if view and view.active == leaf.windowID and cols[ci][1] then
+        view.active = cols[ci][1].windowID
+    end
     commit(key, cols)
     Focus.focus(win)
 end
@@ -1104,6 +1136,72 @@ function M.pointerMayFocus(id)
     if not ci then return true end
     local x = M.viewport(view.starts, view.widths, view.viewW, view.x, ci, "never")
     return math.abs(x - view.x) <= most * view.viewW + 1
+end
+
+local EDGE_WIDTH = 3
+
+local function fullScreenColumn(key, view)
+    if not view or not view.cols or #view.cols < 2 then return nil, false end
+    local focusID = view.focusID or (Util.focusHistory and Util.focusHistory[1])
+    local ci = focusID and locate(view.cols, focusID)
+    if not ci then return nil, false end
+    local isFullCol = view.cols[ci].full == true
+        or (view.widths and view.widths[ci] and view.viewW and view.widths[ci] >= view.viewW - 1)
+    local isFilled = S.maximized and S.maximized[key] ~= nil
+    if not isFullCol and not isFilled then return nil, false end
+    return ci, isFilled
+end
+
+-- Screen-edge trigger zones for full-screen / full-width scrolling columns
+-- whose adjacent column on that side is scrolled away (or covered by fill):
+-- moving the pointer to that edge focuses that side's next column.
+function M.edgeZones()
+    local zones = {}
+    if not S.tilingEnabled or not (hs and hs.screen and hs.screen.allScreens) then return zones end
+    for _, screen in ipairs(hs.screen.allScreens()) do
+        local key = Tree.keyForScreen(screen)
+        if key and not (S.untiled and S.untiled[key]) and M.enabled(key) then
+            local view = views[key]
+            local ci, isFilled = fullScreenColumn(key, view)
+            if ci then
+                local full = screen.fullFrame and screen:fullFrame() or screen:frame()
+                local sf = screen:frame()
+                if full and sf then
+                    for _, side in ipairs({ "left", "right" }) do
+                        local nextCol = view.cols[ci + STEP[side]]
+                        local target = nextCol and activeIn(nextCol)
+                        if target and (isFilled or away[target.windowID]) then
+                            local frame = side == "left"
+                                and { x = full.x - 1, y = sf.y, w = EDGE_WIDTH + 1, h = sf.h }
+                                or { x = full.x + full.w - EDGE_WIDTH, y = sf.y, w = EDGE_WIDTH + 1, h = sf.h }
+                            zones[#zones + 1] = {
+                                key = key,
+                                side = side,
+                                edgeKey = key .. ":" .. side,
+                                frame = frame,
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return zones
+end
+
+-- Focuses the adjacent scrolling column on `side` ("left" or "right") of
+-- workspace `key` when the current column is full screen / full width.
+function M.focusEdge(key, side)
+    if not S.tilingEnabled or not key or not M.enabled(key) then return false end
+    local d = STEP[side]
+    if not d or (side ~= "left" and side ~= "right") then return false end
+    local view = views[key]
+    local ci, isFilled = fullScreenColumn(key, view)
+    if not ci then return false end
+    local nextCol = view.cols[ci + d]
+    local target = nextCol and activeIn(nextCol)
+    if not target or (not isFilled and not away[target.windowID]) then return false end
+    return focusLeaf(key, target, true)
 end
 
 -- ---------------------------------------------------------------------------

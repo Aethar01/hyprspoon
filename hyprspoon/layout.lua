@@ -384,6 +384,17 @@ local function reconcileTree(key, windows)
         end
     end
 
+    -- Windows whose app is still mid-unhide after a hybrid workspace switch
+    -- keep their place in the tree rather than being pruned and re-inserted.
+    if Spaces.isUnhiding then
+        for _, leaf in ipairs(Tree.leaves(previous)) do
+            local id = leaf.windowID
+            if not valid[id] and Spaces.isUnhiding(id) then
+                waiting[id] = true
+            end
+        end
+    end
+
     -- Members other than the shown one found on show: the kind decides
     -- (see Tree.registerKind). Ones it lets go are tiled as new windows.
     -- Strays (torn-off tabs) are let go: they don't join a focused group.
@@ -855,6 +866,7 @@ local function captureRetile(key, screen, byID, animates, makePlan, apply)
         local ok, err = xpcall(apply, debug.traceback, up)
         S.applyingLayout = was
         if not ok then print("hyprspoon: retile failed: " .. tostring(err)) end
+        Focus.invalidateWindowCache()
     end)
     if started then retileAt[key] = now end
     return started
