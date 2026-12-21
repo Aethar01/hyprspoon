@@ -92,7 +92,7 @@ env.hs.settings = {
 }
 -- Reload the production persistence code, with a setter for isolated cases.
 local function loadFloat()
-    return assert(load(extract("float", "-- Manual overrides persist", "-- Floating windows stay above")
+    return assert(load(extract("float", "-- Manual overrides persist", "-- Floating windows stay")
         .. "return shouldFloat, function(t) savedFloats, placedFloats = t, {} end, forgetFloat",
         "float", "t", env))()
 end
@@ -367,8 +367,18 @@ Discover.cancelLayoutCheck = function(id)
     local pending = Discover.layoutChecks[id]
     if pending then pending.timer:stop() Discover.layoutChecks[id] = nil end
 end
+env.Fit = {
+    recordAccepted = function() end,
+    recordRefusal = function() end,
+    validateFrames = function() return { accepted = true, refusals = {}, overlaps = {}, missing = {} } end,
+    judge = function(req) return { status = "fits", tree = req.tree } end,
+    isFixedSize = function() return false end,
+}
+env.Border = { flashError = function() end, sync = function() end }
+env.Float = { raiseFloating = function() end }
+env.Groupbar = { update = function() end }
 local verify = assert(load(extract("layout", "local function framesMatch(a, b)",
-    "local function applyTree(node") .. "return verifyLayout", "layout", "t", env))()
+    "local function applyTree(node") .. "return verifySingleWindow", "layout", "t", env))()
 local function reset()
     queue, writes, accept = {}, 0, false
     actual = { x = 0, y = 0, w = 100, h = 100 }

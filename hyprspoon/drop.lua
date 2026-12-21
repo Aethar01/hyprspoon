@@ -218,21 +218,34 @@ local function finishDrag(win, point)
         if target.own then return true end
     end
 
-    if target and side ~= "group" then
-        S.trees[state.key] = Tree.removeID(S.trees[state.key], id)
-        S.trees[target.key] = select(1,
-            Scroll.insertBeside(target.key, S.trees[target.key], target.win:id(), id, side))
-        -- Park it on the target's display so the retile keeps it there.
-        win:setFrame(target.frame, 0)
-    elseif not target and not state.member then
-        local dropScreen = screenAt(point)
-        if dropScreen and Tree.keyForScreen(dropScreen) ~= state.key then
+    local function applyDrop()
+        if target and side ~= "group" then
             S.trees[state.key] = Tree.removeID(S.trees[state.key], id)
-            win:setFrame(dropScreen:frame(), 0)
+            S.trees[target.key] = select(1,
+                Scroll.insertBeside(target.key, S.trees[target.key], target.win:id(), id, side))
+            -- Park it on the target's display so the retile keeps it there.
+            win:setFrame(target.frame, 0)
+        elseif not target and not state.member then
+            local dropScreen = screenAt(point)
+            if dropScreen and Tree.keyForScreen(dropScreen) ~= state.key then
+                S.trees[state.key] = Tree.removeID(S.trees[state.key], id)
+                win:setFrame(dropScreen:frame(), 0)
+            end
         end
     end
 
-    Layout.tileNow()
+    local run = Layout.runUserMutation
+    local targetKey = target and target.key or state.key
+    if run and target and side ~= "group" and not Scroll.enabled(targetKey) then
+        local keys = targetKey ~= state.key and { state.key, targetKey } or { state.key }
+        run(keys, applyDrop, {
+            focusID = id,
+            onlyScreenUUID = targetKey == state.key and Tree.keyUUID(state.key) or false,
+        })
+    else
+        applyDrop()
+        Layout.tileNow()
+    end
     return true
 end
 

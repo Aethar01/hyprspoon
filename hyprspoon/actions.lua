@@ -263,21 +263,44 @@ function M.swap(direction)
     local _, leafB, keyB = Layout.locate(other)
     if keyA and keyB and keyA ~= keyB then
         -- Tiles on two displays trade places, and workspaces, sets and all.
-        Tree.swapLeaves(leafA, leafB)
-        S.keyIndex = {}
-        S.applied[win:id()], S.applied[other:id()] = nil, nil
-        Spaces.exchange(win:id(), other:id())
-        Layout.tileNow(false)
-        Focus.focus(win)
-        Util.warpToWindow(win)
+        local widA, widB = win:id(), other:id()
+        local run = Layout.runUserMutation
+        local swapped = run and run({ keyA, keyB }, function()
+            Tree.swapLeaves(leafA, leafB)
+            S.keyIndex = {}
+            S.applied[widA], S.applied[widB] = nil, nil
+            Spaces.exchange(widA, widB)
+        end, {
+            focusID = widA,
+            onlyScreenUUID = false,
+            onRollback = function() Spaces.exchange(widA, widB) end,
+        })
+        if not run then
+            Tree.swapLeaves(leafA, leafB)
+            S.keyIndex = {}
+            S.applied[widA], S.applied[widB] = nil, nil
+            Spaces.exchange(widA, widB)
+            Layout.tileNow(false)
+            swapped = true
+        end
+        if swapped ~= false then
+            Focus.focus(win)
+            Util.warpToWindow(win)
+        end
         return
     elseif keyA or keyB then
         -- Only swap within one layout; frame swaps would be undone by the
         -- next retile.
         if keyA == keyB then
-            Tree.swapIDs(S.trees[keyA], win:id(), other:id())
-            -- Apply the swapped positions immediately.
-            Layout.tileNow(false, Tree.keyUUID(keyA))
+            local run = Layout.runUserMutation
+            if run then
+                run({ keyA }, function()
+                    Tree.swapIDs(S.trees[keyA], win:id(), other:id())
+                end, { focusID = win:id(), onlyScreenUUID = Tree.keyUUID(keyA) })
+            else
+                Tree.swapIDs(S.trees[keyA], win:id(), other:id())
+                Layout.tileNow(false, Tree.keyUUID(keyA))
+            end
         end
     else
         local a = win:frame()
@@ -363,63 +386,76 @@ function M.move(direction)
     end
     if not toKey or S.untiled[toKey] then return end
 
-    local area = S.trees[key].rect
-    S.trees[key] = Tree.removeID(S.trees[key], id)
-    if toKey == key and S.trees[key] then
-        -- Where the tiles are once the layout has closed up.
-        Layout.layOut(S.trees[key], area)
-    end
+    local function applyMove()
+        local area = S.trees[key].rect
+        S.trees[key] = Tree.removeID(S.trees[key], id)
+        if toKey == key and S.trees[key] then
+            -- Where the tiles are once the layout has closed up.
+            Layout.layOut(S.trees[key], area)
+        end
 
-    local tree = S.trees[toKey]
-    local target = nil
-    if tree then
-        if toKey ~= key and Scroll.enabled(toKey) then
-            -- Skip scrolled-away columns whose virtual rects can overlap the source display.
-            local bestD = nil
-            for _, l in ipairs(Tree.leaves(tree)) do
-                if l.rect and not Scroll.isAway(l.windowID) then
-                    local tr = l.rect
-                    local dx = math.max(tr.x - point.x, 0, point.x - (tr.x + tr.w))
-                    local dy = math.max(tr.y - point.y, 0, point.y - (tr.y + tr.h))
-                    local d = dx * dx + dy * dy
-                    if not bestD or d < bestD then target, bestD = l, d end
+        local tree = S.trees[toKey]
+        local target = nil
+        if tree then
+            if toKey ~= key and Scroll.enabled(toKey) then
+                -- Skip scrolled-away columns whose virtual rects can overlap the source display.
+                local bestD = nil
+                for _, l in ipairs(Tree.leaves(tree)) do
+                    if l.rect and not Scroll.isAway(l.windowID) then
+                        local tr = l.rect
+                        local dx = math.max(tr.x - point.x, 0, point.x - (tr.x + tr.w))
+                        local dy = math.max(tr.y - point.y, 0, point.y - (tr.y + tr.h))
+                        local d = dx * dx + dy * dy
+                        if not bestD or d < bestD then target, bestD = l, d end
+                    end
                 end
+            else
+                target = Tree.closestLeaf(tree, point)
             end
-        else
-            target = Tree.closestLeaf(tree, point)
         end
-    end
-    if target and target.rect then
-        local t = target.rect
-        local px = math.max(t.x, math.min(point.x, t.x + t.w))
-        local py = math.max(t.y, math.min(point.y, t.y + t.h))
-        -- Side by side only when it's more than 1.5 times wider than tall,
-        -- as for a window that opens (Hyprland's split_width_multiplier).
-        local side
-        if t.w > 1.5 * t.h then
-            side = px < t.x + t.w / 2 and "left" or "right"
+        if target and target.rect then
+            local t = target.rect
+            local px = math.max(t.x, math.min(point.x, t.x + t.w))
+            local py = math.max(t.y, math.min(point.y, t.y + t.h))
+            -- Side by side only when it's more than 1.5 times wider than tall,
+            -- as for a window that opens (Hyprland's split_width_multiplier).
+            local side
+            if t.w > 1.5 * t.h then
+                side = px < t.x + t.w / 2 and "left" or "right"
+            else
+                side = py < t.y + t.h / 2 and "top" or "bottom"
+            end
+            S.trees[toKey] = select(1, Scroll.insertBeside(toKey, tree, target.windowID, id, side))
+        elseif tree then
+            S.trees[toKey] = select(1, Tree.insertAt(tree, Tree.rightmostLeafID(tree), id))
         else
-            side = py < t.y + t.h / 2 and "top" or "bottom"
+            S.trees[toKey] = Tree.leaf(id)
         end
-        S.trees[toKey] = select(1, Scroll.insertBeside(toKey, tree, target.windowID, id, side))
-    elseif tree then
-        S.trees[toKey] = select(1, Tree.insertAt(tree, Tree.rightmostLeafID(tree), id))
-    else
-        S.trees[toKey] = Tree.leaf(id)
+        if toKey ~= key then
+            -- Park it on the other display so the retile keeps it there (and
+            -- looks up which display it's on afresh).
+            S.keyIndex = {}
+            S.applied[id], S.windowInfo[id] = nil, nil
+            win:setFrame(screen:frame(), 0)
+        end
     end
 
-    if toKey ~= key then
-        -- Park it on the other display so the retile keeps it there (and
-        -- looks up which display it's on afresh).
-        S.keyIndex = {}
-        S.applied[id], S.windowInfo[id] = nil, nil
-        win:setFrame(screen:frame(), 0)
-        Layout.tileNow()
+    local run = Layout.runUserMutation
+    local ok = true
+    if run and not Scroll.enabled(toKey) then
+        local keys = toKey ~= key and { key, toKey } or { key }
+        ok = run(keys, applyMove, {
+            focusID = id,
+            onlyScreenUUID = toKey == key and Tree.keyUUID(key) or false,
+        })
     else
-        Layout.tileNow(false, Tree.keyUUID(key))
+        applyMove()
+        if toKey ~= key then Layout.tileNow() else Layout.tileNow(false, Tree.keyUUID(key)) end
     end
-    Focus.focus(win)
-    Util.warpToWindow(win)
+    if ok ~= false then
+        Focus.focus(win)
+        Util.warpToWindow(win)
+    end
 end
 
 -- Floats a tile, centred on its display, or tiles a float. A pinned
@@ -442,12 +478,34 @@ local function setFloat(win, float)
             win:setTopLeft({ x = sf.x + (sf.w - f.w) / 2, y = sf.y + (sf.h - f.h) / 2 })
         end
         if Util.raiseWindow then Util.raiseWindow(win) else win:raise() end
+        Focus.invalidateWindowCache()
+        Layout.tileNow()
     else
+        local Fit = package.loaded["hyprspoon.fit"]
+        if Fit and Fit.forgetFixedSize then Fit.forgetFixedSize(win) end
         Spaces.setPinned(win, false)
+        Focus.invalidateWindowCache()
+        local screen = win:screen()
+        local key = screen and Tree.keyForScreen(screen)
+        local run = Layout.runUserMutation
+        if run and key and not Scroll.enabled(key) then
+            local members = Tree.membersOf(id)
+            run({ key }, function() end, {
+                focusID = id,
+                extraIDs = members,
+                onlyScreenUUID = screen:getUUID(),
+                onRollback = function()
+                    for _, m in ipairs(members) do
+                        S.autoFloat[m] = true
+                        local w = m == id and win or Util.windowFor(m)
+                        if w then Float.rememberFloat(w) end
+                    end
+                end,
+            })
+        else
+            Layout.tileNow()
+        end
     end
-
-    Focus.invalidateWindowCache()
-    Layout.tileNow()
 end
 
 -- Scrolling columns (`scrolling`), niri's column actions. The
@@ -643,8 +701,17 @@ function M.toggleSplit()
     -- Columns: the splits are what make them columns, so leave them be.
     if not parent or Scroll.enabled(key) then return end
 
-    parent.split = (parent.split == "vertical") and "horizontal" or "vertical"
-    Layout.tileNow(false, Tree.keyUUID(key))
+    local run = Layout.runUserMutation
+    if run then
+        run({ key }, function()
+            parent.split = (parent.split == "vertical") and "horizontal" or "vertical"
+            parent.userPin = true
+        end, { focusID = win:id(), onlyScreenUUID = Tree.keyUUID(key) })
+    else
+        parent.split = (parent.split == "vertical") and "horizontal" or "vertical"
+        parent.userPin = true
+        Layout.tileNow(false, Tree.keyUUID(key))
+    end
 end
 
 -- The tree key of the workspace to act on: the focused tile's, else the
@@ -660,8 +727,17 @@ end
 function M.balance()
     local key = currentKey()
     if not key or not S.trees[key] then return end
-    Tree.balance(S.trees[key])
-    Layout.tileNow(false, Tree.keyUUID(key))
+    local run = Layout.runUserMutation
+    if run and not Scroll.enabled(key) then
+        local w = Focus.currentWindow()
+        run({ key }, function() Tree.balance(S.trees[key]) end, {
+            focusID = w and w:id() or nil,
+            onlyScreenUUID = Tree.keyUUID(key),
+        })
+    else
+        Tree.balance(S.trees[key])
+        Layout.tileNow(false, Tree.keyUUID(key))
+    end
 end
 
 -- Open the next new window on the focused tile's side in a direction
@@ -679,8 +755,17 @@ function M.rotate()
     local key = currentKey()
     if not key or not S.trees[key] then return end
     if Scroll.enabled(key) then return Scroll.cycleWidth(Focus.currentWindow()) end
-    Tree.rotate(S.trees[key])
-    Layout.tileNow(false, Tree.keyUUID(key))
+    local run = Layout.runUserMutation
+    if run then
+        local w = Focus.currentWindow()
+        run({ key }, function() Tree.rotate(S.trees[key]) end, {
+            focusID = w and w:id() or nil,
+            onlyScreenUUID = Tree.keyUUID(key),
+        })
+    else
+        Tree.rotate(S.trees[key])
+        Layout.tileNow(false, Tree.keyUUID(key))
+    end
 end
 
 -- Mirror the workspace's layout left to right. In columns, the focused
@@ -689,8 +774,17 @@ function M.mirror()
     local key = currentKey()
     if not key or not S.trees[key] then return end
     if Scroll.enabled(key) then return Scroll.cycleWidth(Focus.currentWindow(), true) end
-    Tree.mirror(S.trees[key])
-    Layout.tileNow(false, Tree.keyUUID(key))
+    local run = Layout.runUserMutation
+    if run then
+        local w = Focus.currentWindow()
+        run({ key }, function() Tree.mirror(S.trees[key]) end, {
+            focusID = w and w:id() or nil,
+            onlyScreenUUID = Tree.keyUUID(key),
+        })
+    else
+        Tree.mirror(S.trees[key])
+        Layout.tileNow(false, Tree.keyUUID(key))
+    end
 end
 
 -- Lays out the workspace `key` in layout `name` from now on, kept with the

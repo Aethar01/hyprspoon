@@ -23,6 +23,16 @@ S.defaults = {
     minWidth = 240,
     minHeight = 140,
 
+    -- Floating window stand-ins: keeps floating windows visually in front of
+    -- tiles via a floating overlay panel (live WindowServer capture with
+    -- Screen Recording, or frosted app/title card without) and passes clicks
+    -- straight through to the real floater. Set `float = false` or
+    -- `keepOnTop = false` to disable.
+    float = {
+        keepOnTop = true,
+        cardOnly = false,
+    },
+
     -- Modifiers held while dragging anywhere on a window. Set any to false
     -- to disable that binding.
     mouse = {

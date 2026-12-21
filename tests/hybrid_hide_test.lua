@@ -80,4 +80,13 @@ assertEq(pPark[101], true, "park strategy parks 101")
 assertEq(pPark[202], true, "park strategy parks 202")
 assertEq(pPark[501], true, "park strategy parks 501")
 
+-- External unhide decision: stay & park old windows when a new window appears,
+-- switch workspace only when no new window appeared (e.g. Cmd+Tab / Dock click).
+assertEq(Spaces._decideExternalUnhide({ [101] = true }, { 101 }, { [101] = 1 }, { [2] = "S1" }),
+    "switch", "Cmd+Tab/Dock unhide with only old hidden window switches workspace")
+assertEq(Spaces._decideExternalUnhide({ [101] = true }, { 101, 202 }, { [101] = 1 }, { [2] = "S1" }),
+    "stayAndPark", "new unclaimed window during unhide stays on current workspace")
+assertEq(Spaces._decideExternalUnhide({ [101] = true }, { 101, 202 }, { [101] = 1, [202] = 2 }, { [2] = "S1" }),
+    "stayAndPark", "new window already claimed on active workspace stays on current workspace")
+
 print("Hybrid hide tests passed")

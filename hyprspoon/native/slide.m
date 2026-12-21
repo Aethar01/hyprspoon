@@ -88,7 +88,13 @@ enum { ORDER_OUT = 0, ORDER_ABOVE = 1 };
 
 // Captures at the display's nominal resolution (a quarter of the pixels on
 // a Retina display): they're mostly seen moving.
-#define CAPTURE_NOMINAL (1 << 9)
+#define CAPTURE_NOMINAL     (1 << 9)
+// Ignore global display clip and window framing so partially-offscreen
+// (hanging) or parked windows capture their full backing store instead of
+// being clipped to the display edge.
+#define CAPTURE_IGNORE_CLIP (1 << 11)
+#define CAPTURE_FULL_BOUNDS (1 << 15)
+#define CAPTURE_UNCLIPPED   (CAPTURE_NOMINAL | CAPTURE_IGNORE_CLIP | CAPTURE_FULL_BOUNDS)
 
 // Just under the menu bar's level: above every app window and the rings.
 #define OVERLAY_LEVEL 23
@@ -472,6 +478,53 @@ static CGImageRef captureOnClipped(int connection, uint32_t *wids, int count, CG
 
 static CGImageRef captureOn(int connection, uint32_t *wids, int count, CGRect *bounds, bool stacked) {
     return captureOnClipped(connection, wids, count, CGRectZero, bounds, stacked, NULL, NULL, NULL, 0);
+}
+
+// One unclipped capture of `wids` on `connection`, covering the union of their
+// full window bounds (including parts hanging off the display edge or parked).
+// Falls back to display-clipped `captureOnClipped` if WindowServer returns NULL
+// or an image whose dimensions disagree with the unclipped bounds.
+static CGImageRef captureUnclipped(int connection, uint32_t *wids, int count, CGRect *bounds,
+                                   int *outCount, uint32_t *outWids, CGRect *outRects, int maxOut) {
+    CGRect area = CGRectNull;
+    uint32_t keptWids[128];
+    CGRect keptRects[128];
+    int keptCount = 0;
+    for (int i = 0; i < count && keptCount < 128; i++) {
+        CGRect raw;
+        if (SLSGetWindowBounds(connection, wids[i], &raw) != kCGErrorSuccess) continue;
+        if (!validRect(raw)) continue;
+        keptWids[keptCount] = wids[i];
+        keptRects[keptCount] = raw;
+        keptCount++;
+        area = CGRectUnion(area, raw);
+    }
+    if (keptCount == 0 || !validRect(area)) return NULL;
+    CFArrayRef list = SLSHWCaptureWindowList(connection, keptWids, keptCount, CAPTURE_UNCLIPPED);
+    CGImageRef image = NULL;
+    if (list) {
+        if (CFArrayGetCount(list) > 0) image = CGImageRetain((CGImageRef)CFArrayGetValueAtIndex(list, 0));
+        CFRelease(list);
+    }
+    if (image) {
+        CGFloat iw = CGImageGetWidth(image), ih = CGImageGetHeight(image);
+        double sx = iw / area.size.width, sy = ih / area.size.height;
+        if (iw + 2 >= area.size.width && ih + 2 >= area.size.height
+            && fabs(sx - sy) <= fmax(sx, sy) * 0.08) {
+            *bounds = area;
+            if (outCount) {
+                int n = keptCount < maxOut ? keptCount : maxOut;
+                for (int i = 0; i < n; i++) {
+                    if (outWids) outWids[i] = keptWids[i];
+                    if (outRects) outRects[i] = keptRects[i];
+                }
+                *outCount = n;
+            }
+            return image;
+        }
+        CGImageRelease(image);
+    }
+    return captureOnClipped(connection, wids, count, CGRectZero, bounds, false, outCount, outWids, outRects, maxOut);
 }
 
 // A capture of `wids` as they're stacked on screen, on the slide's connection.
@@ -1420,12 +1473,13 @@ static void clippedMirror(CALayer *parent, const Source *s, CGFloat ix, CGFloat 
 // of the window mirrored at that edge, so a scroll bar or border there
 // carries on, and past the band its far edge stretched.
 static CALayer *edgeExtended(CGImageRef image, CGRect area, CGRect src, CGFloat radius, double band) {
-    double sx = CGImageGetWidth(image) / area.size.width, sy = CGImageGetHeight(image) / area.size.height;
+    CGFloat iw = CGImageGetWidth(image), ih = CGImageGetHeight(image);
+    double sx = iw / area.size.width, sy = ih / area.size.height;
     CGRect px = CGRectIntegral(CGRectMake((src.origin.x - area.origin.x) * sx, (src.origin.y - area.origin.y) * sy,
         src.size.width * sx, src.size.height * sy));
-    Source s = { image, CGImageGetWidth(image), CGImageGetHeight(image), px.origin.x, px.origin.y,
-        px.size.width, px.size.height };
-    if (s.w < 3 || s.h < 3) return nil;
+    px = CGRectIntersection(px, CGRectMake(0, 0, iw, ih));
+    if (CGRectIsNull(px) || px.size.width < 3 || px.size.height < 3) return nil;
+    Source s = { image, iw, ih, px.origin.x, px.origin.y, px.size.width, px.size.height };
     CGFloat w = s.w, h = s.h;
     CGFloat pw = src.size.width, ph = src.size.height, far = 1e4;
     // Columns and rows clear of the rounded corners.
@@ -1785,7 +1839,7 @@ static bool recapture(bool newOnly, bool every) {
         uint32_t wids[MAX_TILES];
         memcpy(wids, w->wids, sizeof(uint32_t) * w->count);
         CGRect area = CGRectNull;
-        CGImageRef image = atomic_load(&stopping) ? NULL : captureOn(captureCid, wids, w->count, &area, false);
+        CGImageRef image = atomic_load(&stopping) ? NULL : captureUnclipped(captureCid, wids, w->count, &area, NULL, NULL, NULL, 0);
         dispatch_async(queue, ^{
             capturing = false;
             if (!atomic_load(&stopping) && image && !fadingOut && w->generation == generation
@@ -1927,7 +1981,10 @@ static bool retile(const char *monitor, CGRect frame, CGRect fullFrame, const ch
         if (was[i] < 0 && !tiles[i].appear && !tiles[i].away) wids[captured++] = tiles[i].wid;
     }
     CGRect area = CGRectNull;
-    CGImageRef image = captured ? captureOn(cid, wids, captured, &area, false) : NULL;
+    uint32_t capWids[MAX_TILES];
+    CGRect capRects[MAX_TILES];
+    int capCount = 0;
+    CGImageRef image = captured ? captureUnclipped(cid, wids, captured, &area, &capCount, capWids, capRects, MAX_TILES) : NULL;
     if (captured && !image && !carry) return false;
     Shot *covered = !carry && underCount > 0 ? beneathPicture(under, underCount) : NULL;
 
@@ -1940,6 +1997,41 @@ static bool retile(const char *monitor, CGRect frame, CGRect fullFrame, const ch
         retileStarted = CFAbsoluteTimeGetCurrent();
         retileEnds = 0;
         glideEnds = 0;
+    }
+
+    // Returning parked (`away`) tiles: reuse their kept full-size picture when
+    // it already covers `from`/`to`; otherwise capture the parked window's full
+    // backing store directly so it slides in unstretched instead of popping in.
+    CGImageRef awayImages[MAX_TILES] = { NULL };
+    CGRect awayAreas[MAX_TILES];
+    CALayer *awayBack[MAX_TILES] = { nil };
+    for (int i = 0; i < count; i++) {
+        Tile *t = &tiles[i];
+        bool needsPic = (was[i] < 0) || (boxes[was[i]].sublayers.count == 0);
+        if (!needsPic || !t->away || t->appear) continue;
+        CALayer *back = takeKept(monitor, t->wid);
+        bool entering = !offFrame(t->to, frame);
+        bool backCovers = back
+            && back.frame.size.width + 2 >= t->from.size.width
+            && back.frame.size.height + 2 >= t->from.size.height
+            && back.frame.size.width + 2 >= t->to.size.width
+            && back.frame.size.height + 2 >= t->to.size.height;
+        if (entering && !backCovers) {
+            uint32_t one = t->wid;
+            CGRect a = CGRectNull;
+            CGImageRef single = captureUnclipped(cid, &one, 1, &a, NULL, NULL, NULL, 0);
+            if (single) {
+                if (!back || (a.size.width + 2 >= back.frame.size.width && a.size.height + 2 >= back.frame.size.height)) {
+                    awayImages[i] = single;
+                    awayAreas[i] = a;
+                    [back release];
+                    back = nil;
+                } else {
+                    CGImageRelease(single);
+                }
+            }
+        }
+        awayBack[i] = back;
     }
     copyMonitor(primaryMonitor, monitor);
     retileGeneration = generation;
@@ -2006,11 +2098,32 @@ static bool retile(const char *monitor, CGRect frame, CGRect fullFrame, const ch
             if (ring) styleRing(ring, t);
             CGFloat w = ring ? t->width : 0;
             if (box.sublayers.count == 0) {
-                // Still waiting for its picture: it pops in at the new place.
-                t->appear = true;
-                [box removeAllAnimations];
-                [ring removeAllAnimations];
-                placeHidden(box, ring, to, w);
+                if (awayImages[i] || awayBack[i]) {
+                    CALayer *pic = awayImages[i]
+                        ? edgeExtended(awayImages[i], awayAreas[i], awayAreas[i], t->radius, mirrorBand)
+                        : awayBack[i];
+                    if (pic) [box addSublayer:pic];
+                    if (awayBack[i]) {
+                        [awayBack[i] release];
+                        awayBack[i] = nil;
+                    }
+                    t->appear = false;
+                    [box removeAllAnimations];
+                    [ring removeAllAnimations];
+                    box.opacity = 1;
+                    if (ring) ring.opacity = 1;
+                    CGRect from = CGRectOffset(t->from, -frame.origin.x, -frame.origin.y);
+                    box.anchorPoint = CGPointZero;
+                    if (ring) ring.anchorPoint = CGPointZero;
+                    took = fmax(took, glide(box, from, to, move));
+                    if (ring) glide(ring, outset(from, w), outset(to, w), move);
+                } else {
+                    // Still waiting for its picture: it pops in at the new place.
+                    t->appear = true;
+                    [box removeAllAnimations];
+                    [ring removeAllAnimations];
+                    placeHidden(box, ring, to, w);
+                }
             } else {
                 t->appear = false;
                 took = fmax(took, glide(box, was, to, move));
@@ -2024,11 +2137,16 @@ static bool retile(const char *monitor, CGRect frame, CGRect fullFrame, const ch
             box.cornerRadius = t->radius;
             ring = t->ring && t->width > 0 ? ringLayer(t) : nil;
             CGFloat w = ring ? t->width : 0;
-            CALayer *back = t->away && !t->appear ? takeKept(monitor, t->wid) : nil;
-            if (back) {
-                // Back in view: in with the picture it went with.
-                [box addSublayer:back];
-                [back release];
+            if (awayImages[i] || awayBack[i]) {
+                // Back in view: in with its live unclipped capture or kept picture.
+                CALayer *pic = awayImages[i]
+                    ? edgeExtended(awayImages[i], awayAreas[i], awayAreas[i], t->radius, mirrorBand)
+                    : awayBack[i];
+                if (pic) [box addSublayer:pic];
+                if (awayBack[i]) {
+                    [awayBack[i] release];
+                    awayBack[i] = nil;
+                }
                 CGRect from = CGRectOffset(t->from, -frame.origin.x, -frame.origin.y);
                 box.anchorPoint = CGPointZero;
                 ring.anchorPoint = CGPointZero;
@@ -2039,7 +2157,14 @@ static bool retile(const char *monitor, CGRect frame, CGRect fullFrame, const ch
                 // Empty and unseen until its own capture (popInNew).
                 placeHidden(box, ring, to, w);
             } else {
-                CGRect src = image ? CGRectIntersection(t->from, area) : CGRectNull;
+                CGRect cap = t->from;
+                for (int k = 0; k < capCount; k++) {
+                    if (capWids[k] == t->wid) {
+                        cap = capRects[k];
+                        break;
+                    }
+                }
+                CGRect src = image ? CGRectIntersection(cap, area) : CGRectNull;
                 CALayer *pic = CGRectIsNull(src) || CGRectIsEmpty(src) ? nil : edgeExtended(image, area, src, t->radius, mirrorBand);
                 if (pic) [box addSublayer:pic];
                 CGRect from = pic ? CGRectOffset(src, -frame.origin.x, -frame.origin.y) : to;
@@ -2057,6 +2182,8 @@ static bool retile(const char *monitor, CGRect frame, CGRect fullFrame, const ch
     // Tiles gone from the display since (closed, moved away).
     for (int j = 0; j < shownCount && carry; j++) {
         if (used[j]) continue;
+        CALayer *pic = boxes[j].sublayers.lastObject;
+        if (pic && offFrame(shownTiles[j].to, retileFrame)) keepPicture(retileMonitor, shownTiles[j].wid, pic);
         [boxes[j] removeAllAnimations];
         [boxes[j] removeFromSuperlayer];
         [rings[j] removeAllAnimations];
@@ -2064,6 +2191,10 @@ static bool retile(const char *monitor, CGRect frame, CGRect fullFrame, const ch
     }
     commitChanges();
     if (image) CGImageRelease(image);
+    for (int i = 0; i < count; i++) {
+        if (awayImages[i]) CGImageRelease(awayImages[i]);
+        if (awayBack[i]) [awayBack[i] release];
+    }
 
     shownCount = count;
     memcpy(shownTiles, tiles, sizeof(Tile) * count);
@@ -2269,7 +2400,7 @@ static void liftUp(unsigned serial, uint32_t target, CGRect frame, LiftClaim cla
     if (SLSGetWindowBounds(liftCid, target, &b) != kCGErrorSuccess || b.size.width < 1 || b.size.height < 1) return;
     uint32_t wids[1] = { target };
     CGRect area = CGRectNull;
-    CGImageRef image = captureOn(liftCid, wids, 1, &area, false);
+    CGImageRef image = captureUnclipped(liftCid, wids, 1, &area, NULL, NULL, NULL, 0);
     if (!image) return;
     if (atomic_load(&liftWanted) != serial || (!liftWid && !(liftWid = newOverlay(liftCid, &liftContext, &liftRoot)))) {
         CGImageRelease(image);
@@ -3018,6 +3149,53 @@ static int l_onReady(lua_State *L) {
 
 // stop(): tears down any active slide, retile or drag-effect overlay and
 // clears Lua callbacks without releasing connections.
+// restyle(activeWid or nil, activeColor {r,g,b,a} or nil, inactiveColor {r,g,b,a} or nil):
+// Updates ring colors on a live captureRetile overlay immediately when focus
+// moves mid-retile (e.g. a new window taking focus right after windowCreated
+// started its retile).
+static int l_restyle(lua_State *L) {
+    if (!queue || slideIsStopping()) return 0;
+    uint32_t activeWid = lua_isnoneornil(L, 1) ? 0 : (uint32_t)luaL_checkinteger(L, 1);
+    typedef struct { CGFloat v[4]; } Color4;
+    Color4 act = { { 0, 0, 0, 0 } }, inact = { { 0, 0, 0, 0 } };
+    bool hasAct = false, hasInact = false;
+    if (lua_istable(L, 2)) {
+        hasAct = true;
+        for (int i = 0; i < 4; i++) {
+            lua_rawgeti(L, 2, i + 1);
+            act.v[i] = luaL_optnumber(L, -1, i == 3 ? 1 : 0);
+            lua_pop(L, 1);
+        }
+    }
+    if (lua_istable(L, 3)) {
+        hasInact = true;
+        for (int i = 0; i < 4; i++) {
+            lua_rawgeti(L, 3, i + 1);
+            inact.v[i] = luaL_optnumber(L, -1, i == 3 ? 1 : 0);
+            lua_pop(L, 1);
+        }
+    }
+    dispatch_async(queue, ^{
+        if (!shown || retileGeneration != generation || shownCount <= 0) return;
+        bool changed = false;
+        for (int i = 0; i < shownCount; i++) {
+            if (!rings[i]) continue;
+            bool isAct = activeWid != 0 && shownTiles[i].wid == activeWid;
+            const CGFloat *c = isAct ? (hasAct ? act.v : NULL) : (hasInact ? inact.v : NULL);
+            if (!c) continue;
+            if (memcmp(shownTiles[i].color, c, sizeof(CGFloat) * 4) == 0) continue;
+            memcpy(shownTiles[i].color, c, sizeof(CGFloat) * 4);
+            if (!changed) {
+                beginChanges();
+                changed = true;
+            }
+            styleRing(rings[i], &shownTiles[i]);
+        }
+        if (changed) commitChanges();
+    });
+    return 0;
+}
+
 static int l_stop(lua_State *L) {
     (void)L;
     luaCallbackClear(&onChange);
@@ -3371,6 +3549,7 @@ int luaopen_hyprspoon_native_slide(lua_State *L) {
         { "track", l_track },
         { "finish", l_finish },
         { "retile", l_retile },
+        { "restyle", l_restyle },
         { "onReady", l_onReady },
         { "bounds", l_bounds },
         { "lifter", l_lifter },

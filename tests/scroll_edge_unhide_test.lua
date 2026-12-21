@@ -74,6 +74,13 @@ runIsolated(function()
     }
     package.loaded["hyprspoon.scroll"] = { isAway = function(id) return id == 20 end }
 
+    local restyleCalls = {}
+    package.loaded["hyprspoon.slide"] = {
+        restyleRings = function(id, act, inact)
+            restyleCalls[#restyleCalls + 1] = { id = id, act = act, inact = inact }
+        end,
+    }
+
     local Border = require("hyprspoon.border")
     Border.start()
 
@@ -83,9 +90,13 @@ runIsolated(function()
     Border.focused(win20)
     assert(activeID == 20, "focusing a scrolled-away window must keep active border ID, got " .. tostring(activeID))
     assert(focusCalls[#focusCalls] == 20, "native.focus should be called with 20, not nil")
+    assert(#restyleCalls == 1 and restyleCalls[1].id == 20 and restyleCalls[1].act ~= nil and restyleCalls[1].inact ~= nil,
+        "Border.focused should restyle active captureRetile overlay rings immediately")
 
     Border.focused(win99)
     assert(activeID == nil, "focusing a workspace-hidden window still hides the border")
+    assert(#restyleCalls == 2 and restyleCalls[2].id == nil,
+        "Border.hide should clear active ring accent on captureRetile overlay")
 end)
 
 -- 2. Ffm screen-edge focus triggers Scroll.focusEdge, latches until pointer leaves,

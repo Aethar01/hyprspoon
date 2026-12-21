@@ -425,15 +425,37 @@ local function activeIn(col, valid)
     end
 end
 
+local function colHasFilled(col)
+    for _, leaf in ipairs(col) do
+        if leaf.filled then return true end
+    end
+    return false
+end
+
 -- The column to show and the window focused in it: a window new to the
 -- layout that macOS has focused (it may be focused before it's in the tree,
 -- or laid out before macOS says so), else the one focused last here.
-local function focusOf(cols, view, fresh)
+local function focusOf(cols, view, fresh, byID)
     if fresh then
         local win = Util.focusedWindow()
         local id = win and win:id()
         local ci = id and fresh[id] and locate(cols, id)
         if ci then return ci, id end
+        local hid = Util.focusHistory and Util.focusHistory[1]
+        ci = hid and fresh[hid] and locate(cols, hid)
+        if ci then return ci, hid end
+        if view.known and Layout.wasRecentlyCreated then
+            for fid in pairs(fresh) do
+                if Layout.wasRecentlyCreated(fid) then
+                    local fw = byID and byID[fid]
+                    local silent = fw and Util.rulesFor and Util.rulesFor(fw, true).silent
+                    if not silent then
+                        ci = locate(cols, fid)
+                        if ci then return ci, fid end
+                    end
+                end
+            end
+        end
     end
     local ci = view.focusID and locate(cols, view.focusID)
     if ci then return ci, view.focusID end
@@ -447,7 +469,7 @@ end
 -- where it was relative to the column it was kept by last time, or for a
 -- window just opened that closed, back as it was before; then scrolled to
 -- show column `ci`. Also returns what to keep the view by next time.
-local function placeView(view, cols, starts, widths, viewW, ci)
+local function placeView(view, cols, starts, widths, viewW, ci, focusLeaf)
     local x = view.x or 0
     local prev = view.active and locate(cols, view.active)
     local r = view.restore
@@ -462,6 +484,9 @@ local function placeView(view, cols, starts, widths, viewW, ci)
     if #cols == 1 and opt("centerSingle") then center = "always" end
     if view.pointer and view.pointer == view.focusID then center = "never" end
     if view.pan then return view.pan, prev end
+    if ci and focusLeaf and focusLeaf.filled then
+        return starts[ci], prev
+    end
     if ci then x = M.viewport(starts, widths, viewW, x, ci, center, prev) end
     return x, prev
 end
@@ -479,7 +504,9 @@ function M.arrange(key, tree, area, screen, byID, full)
     local peek = math.max(0, math.min(opt("peek"), math.floor((area.w - S.cfg.minWidth) / 2)))
     local inner = { x = area.x + peek, y = area.y, w = area.w - 2 * peek, h = area.h }
     local own = {}
-    for i, col in ipairs(cols) do own[i] = col.full and 1 or col.width end
+    for i, col in ipairs(cols) do
+        own[i] = (col.full or colHasFilled(col)) and 1 or col.width
+    end
     local widths = M.widths(own, #cols, opt("width"), inner.w, gap, opt("fill"), S.cfg.minWidth)
     local starts = M.strip(widths, gap)
 
@@ -494,8 +521,31 @@ function M.arrange(key, tree, area, screen, byID, full)
             end
         end
     end
-    local ci, focusID = focusOf(cols, view, fresh)
-    local x, prev = placeView(view, cols, starts, widths, inner.w, ci)
+    local ci, focusID = focusOf(cols, view, fresh, byID)
+    local focusLeaf = nil
+    if ci and focusID then
+        for _, leaf in ipairs(cols[ci]) do
+            if leafHas(leaf, focusID) then focusLeaf = leaf break end
+        end
+    end
+    -- Keep per-window fullscreen (`leaf.filled`) synced with the workspace's
+    -- active fill state without wiping other columns' `leaf.filled` flags.
+    if focusLeaf and focusLeaf.filled then
+        local fid = focusLeaf.windowID
+        if S.maximized and (S.maximized[key] ~= fid or not (S.filled and S.filled[key])) then
+            S.maximized[key] = fid
+            if S.filled then S.filled[key] = true end
+            Border.sync()
+        end
+        full = { id = fid, rect = screen:frame() }
+    elseif S.maximized and S.maximized[key] and S.maximized[key] ~= focusID then
+        S.maximized[key] = nil
+        if S.filled then S.filled[key] = nil end
+        full = nil
+        Border.sync()
+    end
+
+    local x, prev = placeView(view, cols, starts, widths, inner.w, ci, focusLeaf)
     -- How far the view moves: what was out of sight comes in by as much.
     local shift = x - (view.x or x)
     -- A window opened from the column focused before, focused in a new
@@ -541,12 +591,21 @@ function M.arrange(key, tree, area, screen, byID, full)
         for j, leaf in ipairs(col) do
             local rect = hs.geometry.rect(colRect.x, y, colRect.w, heights[j])
             y = y + heights[j] + gap
+            local show = where == "show" or where == "hang"
+            local side = where
+            if not view.pan and full and full.id == focusID and leaf.windowID ~= focusID then
+                show = false
+                if side == "show" or side == "hang" then
+                    side = (ci and i < ci) and "left" or "right"
+                end
+            end
             tiles[#tiles + 1] = { leaf = leaf, id = leaf.windowID, rect = rect,
-                show = where == "show" or where == "hang", side = where }
+                show = show, side = side }
         end
     end
 
     -- Moves the windows there, easing over `d` seconds.
+    local screenFrame = screen:frame()
     local function place(d)
         local seen, came, focusedCame = {}, false, false
         for _, t in ipairs(tiles) do
@@ -560,14 +619,17 @@ function M.arrange(key, tree, area, screen, byID, full)
                     away[id] = nil
                     came = true
                     if id == S.ffmFocusedID or id == focusID then focusedCame = true end
-                    local edge = M.edgeRect(rect, a.side, sf)
-                    if d > 0 and not overlapsAny(edge, others) then opts.dx = edge.x - rect.x end
+                    local targetRect = (full and full.id == id and full.rect) or rect
+                    local edge = M.edgeRect(targetRect, a.side, sf)
+                    if d > 0 and not overlapsAny(edge, others) then opts.dx = edge.x - targetRect.x end
                 end
                 Layout.applyTree(leaf, rect, byID, full, opts)
             else
                 -- Kept for directional focus and swaps, which go by tile rects.
-                leaf.rect, leaf.windowRect, leaf.fullRect, leaf.pseudoRect = rect, rect, nil, nil
-                sendAway(id, byID[id], key, rect, t.side, sf, others, d)
+                local parkRect = leaf.filled and screenFrame and hs.geometry.rect(
+                    rect.x, screenFrame.y, screenFrame.w, screenFrame.h) or rect
+                leaf.rect, leaf.windowRect, leaf.fullRect, leaf.pseudoRect = rect, parkRect, nil, nil
+                sendAway(id, byID[id], key, parkRect, t.side, sf, others, d)
             end
         end
         for id, a in pairs(away) do
@@ -594,7 +656,9 @@ function M.arrange(key, tree, area, screen, byID, full)
             if t.show then
                 Layout.applyTree(leaf, rect, {}, full)
             else
-                leaf.rect, leaf.windowRect, leaf.fullRect, leaf.pseudoRect = rect, rect, nil, nil
+                local parkRect = leaf.filled and screenFrame and hs.geometry.rect(
+                    rect.x, screenFrame.y, screenFrame.w, screenFrame.h) or rect
+                leaf.rect, leaf.windowRect, leaf.fullRect, leaf.pseudoRect = rect, parkRect, nil, nil
             end
             local to = leaf.windowRect or rect
             local p = { id = id, win = byID[id], to = to }
@@ -618,7 +682,13 @@ end
 -- tileNow's unchanged-screen shortcut.
 function M.signature(key)
     local view = views[key]
-    return view and string.format("|scroll %.0f", view.x) or ""
+    if not view then return "" end
+    local maxID = S.maximized and S.maximized[key]
+    local filled = S.filled and S.filled[key]
+    if maxID or filled then
+        return string.format("|scroll %.0f|%s|%s", view.x, tostring(maxID or ""), tostring(filled and 1 or 0))
+    end
+    return string.format("|scroll %.0f", view.x)
 end
 
 local function retile(key)
@@ -633,26 +703,28 @@ end
 -- Following focus
 -- ---------------------------------------------------------------------------
 
--- Focus went to `id`: scroll its column into view.
+-- Focus went to `id`: scroll its column into view. Returns true if it
+-- triggered a retile pass.
 function M.reveal(id)
-    if not S.tilingEnabled or not id then return end
-    local _, _, key = Tree.findByID(id)
-    if not key or not M.enabled(key) then return end
+    if not S.tilingEnabled or not id then return false end
+    local _, leaf, key = Tree.findByID(id)
+    if not key or not M.enabled(key) then return false end
     local view = views[key]
-    if not view or not view.cols then return end
+    if not view or not view.cols then return false end
     view.focusID = id
     local f = S.ffmFocus
     view.pointer = f and f.id == id and hs.timer.secondsSinceEpoch() - f.time < 2 and id or nil
     local ci = locate(view.cols, id)
     if ci then
-        local x = placeView(view, view.cols, view.starts, view.widths, view.viewW, ci)
+        local x = placeView(view, view.cols, view.starts, view.widths, view.viewW, ci, leaf)
         if math.abs(x - view.x) < 1 and not away[id] then
             view.active, view.rel = id, x - view.starts[ci]
             if view.openedFrom and view.openedFrom.id ~= id then view.openedFrom = nil end
-            return
+            return false
         end
     end
     retile(key)
+    return true
 end
 
 -- Whether window `id` is scrolled out of sight (or on its way out).
@@ -766,10 +838,14 @@ local function focusLeaf(key, leaf, noWarp)
         view.focusID = leaf.windowID
         view.pointer = nil
     end
-    if S.maximized and S.maximized[key] and S.maximized[key] ~= leaf.windowID then
-        S.maximized[key] = nil
-        if S.filled then S.filled[key] = nil end
-        Border.sync()
+    if S.maximized then
+        local wantMax = leaf.filled and leaf.windowID or nil
+        local wantFill = wantMax ~= nil and true or nil
+        if S.maximized[key] ~= wantMax or (S.filled and S.filled[key] ~= wantFill) then
+            S.maximized[key] = wantMax
+            if S.filled then S.filled[key] = wantFill end
+            Border.sync()
+        end
     end
     Border.focusing(win)
     Layout.tileNow(false, Tree.keyUUID(key))
@@ -998,7 +1074,13 @@ local function setWidth(key, col, p)
     local gap = S.cfg.tiling.innerGap
     local least = math.min(1, M.share(S.cfg.minWidth, view.viewW, gap))
     p = math.max(least, math.min(1, p))
-    for _, leaf in ipairs(col) do leaf.columnWidth, leaf.fullWidth = p, nil end
+    for _, leaf in ipairs(col) do
+        if leaf.filled and S.maximized and S.maximized[key] == leaf.windowID then
+            S.maximized[key] = nil
+            if S.filled then S.filled[key] = nil end
+        end
+        leaf.columnWidth, leaf.fullWidth, leaf.filled = p, nil, nil
+    end
     Tree.saveTrees()
     Layout.tileNow(false, Tree.keyUUID(key))
 end
@@ -1039,7 +1121,13 @@ function M.toggleFullWidth(win)
     local key, cols, ci = context(win)
     if not key then return false end
     local full = not cols[ci].full
-    for _, leaf in ipairs(cols[ci]) do leaf.fullWidth = full or nil end
+    for _, leaf in ipairs(cols[ci]) do
+        if leaf.filled and S.maximized and S.maximized[key] == leaf.windowID then
+            S.maximized[key] = nil
+            if S.filled then S.filled[key] = nil end
+        end
+        leaf.fullWidth, leaf.filled = full or nil, nil
+    end
     Tree.saveTrees()
     Layout.tileNow(false, Tree.keyUUID(key))
     return true

@@ -706,4 +706,39 @@ do
         "source column stays half-visible on left while expelled column fills right")
 end
 
+-- Per-window fullscreen (`leaf.filled`) survives opening a new window and
+-- scrolling away/back without pulling the fullscreen window out of fullscreen.
+do
+    S.trees.ws1 = Scroll.build({ { L(1) } })
+    leaves()[1].filled = true
+    S.maximized.ws1, S.filled.ws1 = 1, true
+    focus(1)
+    arrange()
+    assert(S.maximized.ws1 == 1 and S.filled.ws1 == true, "window 1 starts filled")
+    assert(not Scroll.isAway(1), "filled window 1 is visible")
+
+    -- Open a new window 2 beside fullscreen window 1 and focus it.
+    S.trees.ws1 = Scroll.insert(S.trees.ws1, 1, 2, "right")
+    focus(2)
+    arrange()
+    assert(leaves()[1].filled == true, "window 1 keeps leaf.filled when window 2 opens")
+    assert(S.maximized.ws1 == nil and S.filled.ws1 == nil, "workspace fill clears while non-filled window 2 is focused")
+    -- Minimal scroll (1 half-column over, not 2): window 1 hangs on the left
+    -- beside window 2 on the right, rather than jumping to an empty half-screen.
+    assert(not Scroll.isAway(1) and rectOf(1) and rectOf(1).x == 10 - 495,
+        "filled window 1 hangs on left beside new window 2 (1 step scroll)")
+    assert(not Scroll.isAway(2) and rectOf(2) and rectOf(2).x == 10 + 990 - 495,
+        "new window 2 sits on right half beside window 1")
+
+    -- Returning focus to window 1 restores fullscreen immediately.
+    Scroll.focus(byID[2], "left")
+    focus(1)
+    arrange()
+    assert(leaves()[1].filled == true, "window 1 still has leaf.filled")
+    assert(S.maximized.ws1 == 1 and S.filled.ws1 == true, "returning to window 1 restores fullscreen")
+    assert(not Scroll.isAway(1) and Scroll.isAway(2), "filled window 1 shows while window 2 parks away")
+
+    S.maximized.ws1, S.filled.ws1 = nil, nil
+end
+
 print("Scroll tests passed")

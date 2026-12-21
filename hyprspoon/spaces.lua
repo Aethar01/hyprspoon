@@ -94,6 +94,28 @@ local unhidingPids = {} -- pid -> timestamp when sync() requested app:unhide()
 local recentlyUnhid = {} -- pid -> timestamp when windowVisible cleared unhidingPids
 local pendingUnhideFocus = nil -- { ws = n, warp = bool, at = ts } while waiting on async unhide
 local unhideWatcher = nil
+local unhideSwitchTimers = {} -- pid -> timer deferring workspace switch on external unhide
+local suppressSwitchForPid = {} -- pid -> timestamp until which focusedParked ignores pid
+local parkHiddenWindowsOfPid -- forward declaration for M.place / M.focusedParked
+
+local function focusClaimedWindow(win)
+    if not win then return end
+    if Focus and Focus.focus then
+        Focus.focus(win)
+    elseif win.focus then
+        win:focus()
+    end
+end
+
+local function claimExternalUnhide(pid, newWin)
+    if unhideSwitchTimers[pid] then
+        unhideSwitchTimers[pid]:stop()
+        unhideSwitchTimers[pid] = nil
+    end
+    suppressSwitchForPid[pid] = hs.timer.secondsSinceEpoch() + 0.6
+    if parkHiddenWindowsOfPid then parkHiddenWindowsOfPid(pid) end
+    if newWin then focusClaimedWindow(newWin) end
+end
 
 -- Derived by refresh() from the above and the connected displays.
 local connected = {} -- screen UUID -> hs.screen
@@ -1529,6 +1551,15 @@ function M.place(win, force)
     if id and nativeBackground(id) then parked[id] = nil return end
     local n = id and follow(id)
     if not n then
+        -- If this brand-new window belongs to an app that just externally
+        -- unhid from another workspace, claim it immediately instead of
+        -- waiting out the unhide fallback timer.
+        if id then
+            local pid = (Util.pidByID and Util.pidByID[id]) or (win.pid and win:pid())
+            if pid and unhideSwitchTimers[pid] then
+                claimExternalUnhide(pid, win)
+            end
+        end
         -- A pin returning from minimize or full screen rejoins its display.
         -- With tiling off nothing else claims a new window straight away;
         -- one a rule sends to a workspace shouldn't wait for a switch.
@@ -1564,11 +1595,35 @@ function M.focusedParked(win)
     local id = win and win:id()
     if not id then return end
     local now = hs.timer.secondsSinceEpoch()
+    local pid = (Util.pidByID and Util.pidByID[id]) or (win.pid and win:pid())
+    if pid and (unhideSwitchTimers[pid] or (suppressSwitchForPid[pid] or 0) > now) then
+        return
+    end
     local going = Focus.goneBefore(win)
     if going or now - lastSwitch < 0.5 or now - S.lastGoneTime < 1 then
         local n = active[pointerUUID()]
         if n then focusWorkspace(n, false, going) end
         return
+    end
+    -- If this app just opened a brand-new window (not yet in `of`, or already
+    -- claimed on a shown workspace), macOS briefly focusing its old parked
+    -- window must not yank us away from the current workspace.
+    if pid then
+        local app = win.application and win:application()
+        local appWins = app and app.allWindows and app:allWindows() or {}
+        for _, aw in ipairs(appWins) do
+            local aid = aw and aw.id and aw:id()
+            if aid and aid ~= id and (not of[aid] or shown[of[aid]])
+               and (not aw.isStandard or aw:isStandard()) then
+                suppressSwitchForPid[pid] = now + 0.6
+                if of[id] and not shown[of[id]] and not parked[id] then
+                    park(win, of[id])
+                    save()
+                end
+                focusClaimedWindow(aw)
+                return
+            end
+        end
     end
     local leaf, key
     if Tree.setOf then leaf, key = Tree.setOf(id) end
@@ -2098,6 +2153,40 @@ function M.currentWorkspace()
     return uuid and active[uuid] or nil
 end
 
+-- Pure helper: decides whether an external app unhide should switch to the
+-- app's hidden workspace ("switch") or stay on the current workspace and park
+-- its old hidden windows ("stayAndPark") because a brand-new window appeared.
+local function decideExternalUnhide(beforeIDs, currentAppWindowIDs, ofMap, shownMap)
+    for _, wid in ipairs(currentAppWindowIDs or {}) do
+        if wid and (not beforeIDs[wid] or (ofMap[wid] and shownMap[ofMap[wid]])) then
+            return "stayAndPark"
+        end
+    end
+    for wid, ws in pairs(ofMap or {}) do
+        if not beforeIDs[wid] and shownMap[ws] then
+            -- Handled via currentAppWindowIDs when pid matches; keep pure check simple.
+        end
+    end
+    return "switch"
+end
+
+M._decideExternalUnhide = decideExternalUnhide
+
+parkHiddenWindowsOfPid = function(pid)
+    local parkedAny = false
+    for id, n in pairs(of) do
+        local wPid = Util.pidByID and Util.pidByID[id]
+        if wPid == pid and (not shown[n] or behind[n]) and not pinned[id] and not parked[id] then
+            local win = (Util.winByID and Util.winByID[id]) or (Util.windowFor and Util.windowFor(id))
+            if win and (not win.id or win:id() == id) then
+                park(win, n)
+                parkedAny = true
+            end
+        end
+    end
+    if parkedAny then save() end
+end
+
 function M.start()
     lastScreenSig = screenSignature()
     refresh()
@@ -2110,31 +2199,65 @@ function M.start()
             -- Ignore unhides triggered during our own switch settle window.
             if hs.timer.secondsSinceEpoch() < (lastSwitch + 0.45) then return end
             hiddenApps[pid] = nil
-            local policy = (S.cfg and S.cfg.unhidePolicy) or "switchToWorkspace"
-            if policy == "rehide" then
-                setAppHidden(pid, true)
-                hiddenApps[pid] = true
-                return
-            end
-            -- Switch to the MRU workspace holding a window of this app.
-            local targetWS = nil
-            for _, id in ipairs(Util.focusHistory or {}) do
-                if (Util.pidByID and Util.pidByID[id]) == pid and of[id] then
-                    targetWS = of[id]
-                    break
+
+            -- Snapshot this app's known window IDs before checking whether a new
+            -- window caused the unhide (e.g. Option+Return / AppleScript new
+            -- window / open -a while the app was hidden on another workspace).
+            local beforeIDs = {}
+            for id in pairs(of) do
+                if (Util.pidByID and Util.pidByID[id]) == pid then
+                    beforeIDs[id] = true
                 end
             end
-            if not targetWS then
-                for id, n in pairs(of) do
-                    if (Util.pidByID and Util.pidByID[id]) == pid then
-                        targetWS = n
+
+            local function resolveUnhide()
+                unhideSwitchTimers[pid] = nil
+                local appWinIDs, newWin = {}, nil
+                local appWins = app.allWindows and app:allWindows() or {}
+                for _, aw in ipairs(appWins) do
+                    local aid = aw and aw.id and aw:id()
+                    if aid and (not aw.isStandard or aw:isStandard()) then
+                        appWinIDs[#appWinIDs + 1] = aid
+                        if not beforeIDs[aid] or (of[aid] and shown[of[aid]]) then
+                            newWin = newWin or aw
+                        end
+                    end
+                end
+                local decision = decideExternalUnhide(beforeIDs, appWinIDs, of, shown)
+                if decision == "stayAndPark" then
+                    claimExternalUnhide(pid, newWin)
+                    return
+                end
+
+                local policy = (S.cfg and S.cfg.unhidePolicy) or "switchToWorkspace"
+                if policy == "rehide" then
+                    setAppHidden(pid, true)
+                    hiddenApps[pid] = true
+                    return
+                end
+                -- Switch to the MRU workspace holding a window of this app.
+                local targetWS = nil
+                for _, id in ipairs(Util.focusHistory or {}) do
+                    if (Util.pidByID and Util.pidByID[id]) == pid and of[id] then
+                        targetWS = of[id]
                         break
                     end
                 end
+                if not targetWS then
+                    for id, n in pairs(of) do
+                        if (Util.pidByID and Util.pidByID[id]) == pid then
+                            targetWS = n
+                            break
+                        end
+                    end
+                end
+                if targetWS and not shown[targetWS] then
+                    M.gotoWorkspace(targetWS)
+                end
             end
-            if targetWS and not shown[targetWS] then
-                M.gotoWorkspace(targetWS)
-            end
+
+            if unhideSwitchTimers[pid] then unhideSwitchTimers[pid]:stop() end
+            unhideSwitchTimers[pid] = hs.timer.doAfter(0.08, resolveUnhide)
         end):start()
     end
 end
@@ -2146,6 +2269,11 @@ function M.stop()
     unhidingPids = {}
     recentlyUnhid = {}
     pendingUnhideFocus = nil
+    suppressSwitchForPid = {}
+    for pid, t in pairs(unhideSwitchTimers) do
+        if t then t:stop() end
+        unhideSwitchTimers[pid] = nil
+    end
     if unhideWatcher then unhideWatcher:stop() unhideWatcher = nil end
     if ruleSwitchTimer then ruleSwitchTimer:stop() ruleSwitchTimer = nil end
     if saveTimer or next(active) then saveNow() end

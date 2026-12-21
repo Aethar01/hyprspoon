@@ -103,6 +103,8 @@ local Tracker = require("hyprspoon.tracker")
 local Profiles = require("hyprspoon.profiles")
 local Switcher = require("hyprspoon.switcher")
 local Observer = require("hyprspoon.observer")
+local Fit = require("hyprspoon.fit")
+local StandIn = require("hyprspoon.standin")
 
 -- The public API. Actions are plain functions (no `self`), so they can be
 -- handed straight to hs.hotkey.bind; start and stop are Spoon methods.
@@ -456,6 +458,7 @@ function M.stop()
     Groupbar.stop()
     Layout.stop()
     Spaces.stop()
+    StandIn.stop()
     Float.stop()
     Resize.stop()
     Focus.stop()
@@ -684,9 +687,9 @@ function M:start(opts)
                     return
                 end
             end
-            -- A focused float raises itself above the tiles; the others only
-            -- need re-raising when a tile took focus.
-            if not S.autoFloat[id] then Float.raiseFloating() end
+            -- Reconcile floating stand-ins whenever focus changes (both when a
+            -- tile covers a floater and when a floater rises back on top).
+            Float.raiseFloating()
             Spaces.windowFocused(id)
             Focus.noteFocus(win)
         end
@@ -737,6 +740,10 @@ function M:start(opts)
             S.applied[id] = nil
         end
         if settled or S.ffmSnapshot then Focus.invalidateWindowCache() end
+        if id and S.autoFloat[id] and StandIn.follow then
+            local f = win:frame()
+            if f then StandIn.follow(id, f) end
+        end
         if settled then Float.raiseFloating() end
         Resize.onWindowMoved(win)
     end
@@ -796,6 +803,8 @@ function M:start(opts)
         end
         Spaces.forget(id)
         Float.forgetFloat(id)
+        StandIn.forget(id)
+        Fit.forget(id)
         if Discover.forget then Discover.forget(id) end
         if Layout.forget then Layout.forget(id) end
         if Scroll.forget then Scroll.forget(id) end
@@ -984,6 +993,15 @@ function M:start(opts)
         if created and id and not S.applied[id] and Layout.markNewWindow then
             Layout.markNewWindow(id)
         end
+        -- macOS often focuses a newly created window before delivering
+        -- windowFocused; light its border ring ahead of the immediate retile so
+        -- captureRetile shows the accent color on frame 0 instead of grey.
+        if created and id and not Spaces.isHidden(id) and S.ffmFocusedID ~= id then
+            local fw = Util.focusedWindow and Util.focusedWindow()
+            if fw and fw:id() == id then
+                Border.focusing(win)
+            end
+        end
         local immediateNew = not inFilter and win and created and not Layout.mayBeTab(win)
         Layout.scheduleRetile(false, immediateNew)
         if immediateNew and Layout.windowArrivedNow then Layout.windowArrivedNow(win) end
@@ -1114,6 +1132,7 @@ function M:start(opts)
     Bar.start()
     Hud.start()
     Border.start()
+    StandIn.start()
     Groupbar.start()
     Util.watchWindows()
     -- No focus event is coming for the window already focused.
