@@ -30,6 +30,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <math.h>
 #include <os/lock.h>
 #include <pthread.h>
@@ -44,6 +45,15 @@
 #include "luacall.h"
 #include "skylight.h"
 
+// Modules stay loaded over a reload (luaKeepLoaded), so a rebuilt one sits
+// beside the old one: its classes need names of their own.
+#ifdef HS_BUILD
+#define HS_JOIN2(a, b) a##_##b
+#define HS_JOIN(a, b) HS_JOIN2(a, b)
+#define HSStandInView HS_JOIN(HSStandInViewBuild, HS_BUILD)
+#define HSStandInPanel HS_JOIN(HSStandInPanelBuild, HS_BUILD)
+#endif
+
 // ---------------------------------------------------------------------------
 // SkyLight dynamic symbols
 // ---------------------------------------------------------------------------
@@ -55,6 +65,15 @@ static CFTypeRef (*sSLSWindowQueryWindows)(int, CFArrayRef, uint32_t) = NULL;
 static CFTypeRef (*sSLSWindowQueryResultCopyWindows)(CFTypeRef) = NULL;
 static bool (*sSLSWindowIteratorAdvance)(CFTypeRef) = NULL;
 static CFArrayRef (*sSLSWindowIteratorGetCornerRadii)(CFTypeRef) = NULL;
+static CGError (*sSLSNewConnection)(int, int *) = NULL;
+static CGError (*sSLSReleaseConnection)(int) = NULL;
+static CGError (*sSLSGetEventPort)(int, mach_port_t *) = NULL;
+static CGEventRef (*sSLEventCreateNextEvent)(int) = NULL;
+static uint32_t (*sSLSWindowIteratorGetWindowID)(CFTypeRef) = NULL;
+static int (*sSLSWindowIteratorGetPID)(CFTypeRef) = NULL;
+static int (*sSLSWindowIteratorGetLevel)(CFTypeRef) = NULL;
+static float (*sSLSWindowIteratorGetAlpha)(CFTypeRef) = NULL;
+static CGRect (*sSLSWindowIteratorGetBounds)(CFTypeRef) = NULL;
 
 static bool sSLLoaded = false;
 static int sMainCid = 0;
@@ -70,6 +89,15 @@ static void ensureSkyLight(void) {
     sSLSWindowQueryResultCopyWindows = dlsym(RTLD_DEFAULT, "SLSWindowQueryResultCopyWindows");
     sSLSWindowIteratorAdvance = dlsym(RTLD_DEFAULT, "SLSWindowIteratorAdvance");
     sSLSWindowIteratorGetCornerRadii = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetCornerRadii");
+    sSLSNewConnection = dlsym(RTLD_DEFAULT, "SLSNewConnection");
+    sSLSReleaseConnection = dlsym(RTLD_DEFAULT, "SLSReleaseConnection");
+    sSLSGetEventPort = dlsym(RTLD_DEFAULT, "SLSGetEventPort");
+    sSLEventCreateNextEvent = dlsym(RTLD_DEFAULT, "SLEventCreateNextEvent");
+    sSLSWindowIteratorGetWindowID = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetWindowID");
+    sSLSWindowIteratorGetPID = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetPID");
+    sSLSWindowIteratorGetLevel = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetLevel");
+    sSLSWindowIteratorGetAlpha = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetAlpha");
+    sSLSWindowIteratorGetBounds = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetBounds");
     if (sSLSMainConnectionID) sMainCid = sSLSMainConnectionID();
 }
 
@@ -127,6 +155,9 @@ static CGFloat windowCornerRadius(uint32_t wid, CGFloat fallback) {
 static LuaCallback gOnTouch = LUA_CALLBACK_NONE;
 static LuaCallback gOnPress = LUA_CALLBACK_NONE;
 static atomic_bool gStopping = false;
+// Goes up with every stop: blocks still waiting on the main queue belong to
+// the run that queued them, and do nothing in a later one.
+static atomic_uint gRun = 0;
 static const int64_t STANDIN_EVENT_MARKER = 0x48535449; // 'HSTI'
 
 // ---------------------------------------------------------------------------
@@ -445,6 +476,7 @@ static void captureOneAsync(uint32_t wid, uint64_t gen) {
     ensureSkyLight();
     if (!gCaptureQueue || !sMainCid || !sSLSHWCaptureWindowList || atomic_load(&gStopping)) return;
     if (!CGPreflightScreenCaptureAccess()) return;
+    unsigned run = atomic_load(&gRun);
     dispatch_async(gCaptureQueue, ^{
         if (atomic_load(&gStopping)) return;
         uint32_t id = wid;
@@ -457,7 +489,7 @@ static void captureOneAsync(uint32_t wid, uint64_t gen) {
         if (arr) CFRelease(arr);
         if (!img) return;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!atomic_load(&gStopping)) {
+            if (!atomic_load(&gStopping) && atomic_load(&gRun) == run) {
                 Entry *e = findEntry(wid);
                 if (e && e->captureGen == gen && e->view) {
                     [e->view setImage:img];
@@ -554,6 +586,154 @@ static bool isKnownFloaterLocked(uint32_t wid) {
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// Which window a press lands on
+// ---------------------------------------------------------------------------
+//
+// The tap holds the click up until its callback returns, and a window list
+// can take half a second while WindowServer is busy (see listCid in
+// border.m). So it's asked for on a queue, over a connection of our own with
+// no CoreAnimation transactions to wait for, and the tap waits PRESS_WAIT at
+// most: past that the click goes on as if nothing covered the tile, and the
+// stand-in shows a moment later, from the focus change.
+
+#define PRESS_WAIT 0.025
+
+typedef struct {
+    CGPoint point;
+    uint32_t hit;                      // topmost window under the point, not ours
+    uint32_t floaters[MAX_ENTRIES];    // managed floaters on screen
+    int floaterCount;
+    dispatch_semaphore_t done;
+    atomic_int holders;                // the tap and the queue: the last frees it
+} Press;
+
+static dispatch_queue_t gListQueue = NULL; // owns gListCid's calls and its drain
+static int gListCid = 0;
+static dispatch_source_t gListDrain = NULL;
+static mach_port_t gListPort = MACH_PORT_NULL;
+
+// Unread events would fill the connection up until WindowServer stalls on it.
+static void drainList(void *unused) {
+    (void)unused;
+    struct {
+        mach_msg_header_t header;
+        char body[4096];
+    } message;
+    for (;;) {
+        mach_msg_return_t r = mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(message),
+            gListPort, 0, MACH_PORT_NULL);
+        if (r == MACH_MSG_SUCCESS) mach_msg_destroy(&message.header);
+        else if (r != MACH_RCV_TOO_LARGE) break;
+    }
+    CGEventRef event;
+    while ((event = sSLEventCreateNextEvent(gListCid))) CFRelease(event);
+}
+
+static void openList(void) {
+    ensureSkyLight();
+    if (gListQueue) return;
+    gListQueue = dispatch_queue_create("hyprspoon.standin.list",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    if (!(sSLSNewConnection && sSLSReleaseConnection && sSLSGetEventPort && sSLEventCreateNextEvent
+            && sSLSWindowQueryWindows && sSLSWindowQueryResultCopyWindows && sSLSWindowIteratorAdvance
+            && sSLSWindowIteratorGetWindowID && sSLSWindowIteratorGetPID && sSLSWindowIteratorGetLevel
+            && sSLSWindowIteratorGetAlpha && sSLSWindowIteratorGetBounds)) {
+        return; // CGWindowList instead
+    }
+    if (sSLSNewConnection(0, &gListCid) != kCGErrorSuccess) {
+        gListCid = 0;
+        return;
+    }
+    gListPort = MACH_PORT_NULL;
+    if (sSLSGetEventPort(gListCid, &gListPort) != kCGErrorSuccess || gListPort == MACH_PORT_NULL) {
+        sSLSReleaseConnection(gListCid);
+        gListCid = 0;
+        return;
+    }
+    gListDrain = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, gListPort, 0, gListQueue);
+    dispatch_source_set_event_handler_f(gListDrain, drainList);
+    dispatch_resume(gListDrain);
+    dispatch_async_f(gListQueue, NULL, drainList);
+}
+
+// After the tap's thread has gone: nothing asks any more.
+static void closeList(void) {
+    if (gListDrain) {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_source_set_cancel_handler(gListDrain, ^{ dispatch_semaphore_signal(done); });
+        dispatch_source_cancel(gListDrain);
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        dispatch_release(done);
+        dispatch_release(gListDrain);
+        gListDrain = NULL;
+    }
+    if (gListQueue) {
+        dispatch_sync(gListQueue, ^{});
+        dispatch_release(gListQueue);
+        gListQueue = NULL;
+    }
+    if (gListCid) sSLSReleaseConnection(gListCid);
+    gListCid = 0;
+}
+
+static void dropPress(Press *p) {
+    if (atomic_fetch_sub(&p->holders, 1) != 1) return;
+    dispatch_release(p->done);
+    free(p);
+}
+
+// One window of the list, front to back.
+static void pressWindow(Press *p, pid_t self, uint32_t wid, pid_t pid, int level, double alpha, CGRect bounds) {
+    if (!wid || alpha <= 0.01) return;
+    if (p->floaterCount < MAX_ENTRIES) {
+        os_unfair_lock_lock(&gZonesLock);
+        bool known = isKnownFloaterLocked(wid);
+        os_unfair_lock_unlock(&gZonesLock);
+        if (known) p->floaters[p->floaterCount++] = wid;
+    }
+    if (!p->hit && pid != self && level >= 0 && level <= 8 && CGRectContainsPoint(bounds, p->point)) {
+        p->hit = wid;
+    }
+}
+
+static void findPress(void *context) {
+    Press *p = context;
+    pid_t self = getpid();
+    if (gListCid) {
+        CFTypeRef query = sSLSWindowQueryWindows(gListCid, NULL, 0);
+        CFTypeRef it = query ? sSLSWindowQueryResultCopyWindows(query) : NULL;
+        while (it && sSLSWindowIteratorAdvance(it)) {
+            int level = sSLSWindowIteratorGetLevel(it);
+            if (level < kCGBackstopMenuLevel) break; // the desktop's, behind everything
+            pressWindow(p, self, sSLSWindowIteratorGetWindowID(it), sSLSWindowIteratorGetPID(it), level,
+                sSLSWindowIteratorGetAlpha(it), sSLSWindowIteratorGetBounds(it));
+        }
+        if (it) CFRelease(it);
+        if (query) CFRelease(query);
+    } else {
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+        for (CFIndex i = 0; list && i < CFArrayGetCount(list); i++) {
+            CFDictionaryRef info = CFArrayGetValueAtIndex(list, i);
+            int32_t wid = 0, pid = 0, level = 0;
+            double alpha = 1;
+            CGRect bounds;
+            CFNumberRef n = CFDictionaryGetValue(info, kCGWindowNumber);
+            if (n) CFNumberGetValue(n, kCFNumberSInt32Type, &wid);
+            if ((n = CFDictionaryGetValue(info, kCGWindowOwnerPID))) CFNumberGetValue(n, kCFNumberSInt32Type, &pid);
+            if ((n = CFDictionaryGetValue(info, kCGWindowLayer))) CFNumberGetValue(n, kCFNumberSInt32Type, &level);
+            if ((n = CFDictionaryGetValue(info, kCGWindowAlpha))) CFNumberGetValue(n, kCFNumberDoubleType, &alpha);
+            CFDictionaryRef b = CFDictionaryGetValue(info, kCGWindowBounds);
+            if (!b || !CGRectMakeWithDictionaryRepresentation(b, &bounds)) continue;
+            pressWindow(p, self, (uint32_t)wid, pid, level, alpha, bounds);
+        }
+        if (list) CFRelease(list);
+    }
+    dispatch_semaphore_signal(p->done);
+    dropPress(p);
+}
+
 static CGEventRef pressTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *ctx) {
     (void)proxy;
     (void)ctx;
@@ -581,48 +761,22 @@ static CGEventRef pressTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     os_unfair_lock_unlock(&gZonesLock);
     if (matchCount == 0) return event;
 
-    // Hit-test front-to-back in WindowServer's on-screen list to confirm the
-    // click actually lands on the matched tile (not on a floater/menu above it).
-    CFArrayRef list = CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-        kCGNullWindowID);
-    if (!list) return event;
-
-    pid_t ownPid = getpid();
-    uint32_t hitWid = 0;
+    // Confirm the click lands on the matched tile, not on a floater or menu
+    // above it.
+    if (!gListQueue) return event;
+    Press *press = calloc(1, sizeof(Press));
+    if (!press) return event;
+    press->point = pt;
+    press->done = dispatch_semaphore_create(0);
+    atomic_init(&press->holders, 2);
+    dispatch_async_f(gListQueue, press, findPress);
+    bool answered = dispatch_semaphore_wait(press->done,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(PRESS_WAIT * NSEC_PER_SEC))) == 0;
+    uint32_t hitWid = answered ? press->hit : 0;
+    int onScreenCount = answered ? press->floaterCount : 0;
     uint32_t onScreenFloaters[MAX_ENTRIES];
-    int onScreenCount = 0;
-    CFIndex count = CFArrayGetCount(list);
-
-    os_unfair_lock_lock(&gZonesLock);
-    for (CFIndex i = 0; i < count; i++) {
-        CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(list, i);
-        if (!info) continue;
-        uint32_t wid = 0;
-        int32_t pid = 0, layer = 0;
-        double alpha = 1.0;
-        CFNumberRef nWid = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowNumber);
-        CFNumberRef nPid = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowOwnerPID);
-        CFNumberRef nLayer = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowLayer);
-        CFNumberRef nAlpha = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowAlpha);
-        CFDictionaryRef bDict = (CFDictionaryRef)CFDictionaryGetValue(info, kCGWindowBounds);
-        if (!nWid || !CFNumberGetValue(nWid, kCFNumberSInt32Type, &wid) || !wid) continue;
-        if (nPid) CFNumberGetValue(nPid, kCFNumberSInt32Type, &pid);
-        if (nLayer) CFNumberGetValue(nLayer, kCFNumberSInt32Type, &layer);
-        if (nAlpha) CFNumberGetValue(nAlpha, kCFNumberDoubleType, &alpha);
-        if (alpha <= 0.01) continue;
-        CGRect b = CGRectZero;
-        if (!bDict || !CGRectMakeWithDictionaryRepresentation(bDict, &b)) continue;
-
-        if (isKnownFloaterLocked(wid) && onScreenCount < MAX_ENTRIES) {
-            onScreenFloaters[onScreenCount++] = wid;
-        }
-        if (hitWid == 0 && pid != ownPid && layer >= 0 && layer <= 8 && CGRectContainsPoint(b, pt)) {
-            hitWid = wid;
-        }
-    }
-    os_unfair_lock_unlock(&gZonesLock);
-    CFRelease(list);
+    memcpy(onScreenFloaters, press->floaters, sizeof(uint32_t) * (size_t)onScreenCount);
+    dropPress(press);
 
     if (!hitWid) return event;
 
@@ -661,8 +815,9 @@ static CGEventRef pressTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         if (fCopy && pCopy) {
             memcpy(fCopy, raisedFloaters, sizeof(uint32_t) * (size_t)raisedCount);
             memcpy(pCopy, raisedPanels, sizeof(uint32_t) * (size_t)raisedCount);
+            unsigned run = atomic_load(&gRun);
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!atomic_load(&gStopping) && luaCallbackPush(&gOnPress)) {
+                if (!atomic_load(&gStopping) && atomic_load(&gRun) == run && luaCallbackPush(&gOnPress)) {
                     lua_pushinteger(gOnPress.L, (lua_Integer)tid);
                     lua_createtable(gOnPress.L, raisedCount, 0);
                     for (int i = 0; i < raisedCount; i++) {
@@ -756,6 +911,7 @@ static int l_start(lua_State *L) {
         luaCallbackSet(&gOnPress, L, -1);
         lua_pop(L, 1);
     }
+    openList();
     startPressTap();
     return 0;
 }
@@ -1085,7 +1241,9 @@ static int l_hideAll(lua_State *L) {
 
 static void stopAll(void) {
     atomic_store(&gStopping, true);
+    atomic_fetch_add(&gRun, 1);
     stopPressTap();
+    closeList();
     os_unfair_lock_lock(&gZonesLock);
     gZoneCount = 0;
     gFloaterIDCount = 0;
@@ -1124,6 +1282,7 @@ static int l_gc(lua_State *L) {
 }
 
 int luaopen_hyprspoon_native_standin(lua_State *L) {
+    luaKeepLoaded((const void *)luaopen_hyprspoon_native_standin);
     atomic_store(&gStopping, false);
     ensureSkyLight();
 

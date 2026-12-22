@@ -3443,6 +3443,7 @@ static int l_gc(lua_State *L) {
 }
 
 int luaopen_hyprspoon_native_slide(lua_State *L) {
+    luaKeepLoaded((const void *)luaopen_hyprspoon_native_slide);
     const char *missing = loadSymbols();
     if (missing) return luaL_error(L, "hyprspoon.native.slide: SkyLight has no %s", missing);
     if (!positionKey) {
@@ -3525,8 +3526,13 @@ int luaopen_hyprspoon_native_slide(lua_State *L) {
     dispatch_source_set_event_handler_f(popInTimer, popInNew);
     dispatch_resume(popInTimer);
     popGeneration = 0;
+    popTries = 0;
     shownCount = 0;
     retileGeneration = 0;
+    retileRefresh = REFRESH_OFF;
+    fadingOut = false;
+    atomic_store(&trackQueued, false);
+    atomic_store(&liftMoveQueued, false);
     memset(pictures, 0, sizeof(pictures));
     memset(thumbs, 0, sizeof(thumbs));
     wallpaperCount = 0;

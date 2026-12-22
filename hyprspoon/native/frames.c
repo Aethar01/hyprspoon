@@ -42,6 +42,7 @@
 #include <unistd.h>
 
 #include "frames.h"
+#include "luacall.h"
 #include "skylight.h"
 
 extern AXError _AXUIElementGetWindow(AXUIElementRef, CGWindowID *);
@@ -955,6 +956,7 @@ static int l_gc(lua_State *L) {
 }
 
 int luaopen_hyprspoon_native_frames(lua_State *L) {
+    luaKeepLoaded((const void *)luaopen_hyprspoon_native_frames);
     atomic_store(&stopping, false);
     appCount = 0;
     requestCount = 0;

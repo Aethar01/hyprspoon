@@ -329,6 +329,7 @@ static int l_gc(lua_State *L) {
 }
 
 int luaopen_hyprspoon_native_hover(lua_State *L) {
+    luaKeepLoaded((const void *)luaopen_hyprspoon_native_hover);
     static const luaL_Reg funcs[] = {
         { "start", l_start },
         { "snapshot", l_snapshot },

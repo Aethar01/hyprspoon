@@ -426,6 +426,42 @@ local function disabledFeatures()
     return out
 end
 
+-- Native modules stay loaded over reloads (luaKeepLoaded in native/luacall.h),
+-- and macOS gives back the one it has for a path however often the file there
+-- is rebuilt. So each build is loaded through a hard link named after its
+-- file, in native/.loaded, and the links of older builds go. Without one
+-- (a read-only folder), a rebuild needs Hammerspoon restarted.
+local function buildPath(path, name)
+    local fs = hs.fs
+    if not (fs and fs.attributes and fs.link and fs.mkdir and fs.dir) then return path end
+    local file = fs.attributes(path)
+    if not (file and file.ino) then return path end
+    local dir = path:match("^(.*/)") .. ".loaded/"
+    local own = string.format("%s-%d-%d.so", name, file.ino, math.floor(tonumber(file.modification) or 0))
+    if not fs.attributes(dir .. own) then
+        fs.mkdir(dir)
+        if not fs.link(path, dir .. own) then return path end
+        local old = {}
+        for entry in fs.dir(dir) do
+            if entry ~= own and entry:match("^(%a+)%-%d+%-%d+%.so$") == name then old[#old + 1] = entry end
+        end
+        for _, entry in ipairs(old) do os.remove(dir .. entry) end
+    end
+    return dir .. own
+end
+
+local function openNative(name, path)
+    local full = "hyprspoon.native." .. name
+    if package.loaded[full] or package.preload[full] or not path then return require(full) end
+    local ok, own = pcall(buildPath, path, name)
+    if not ok or own == path then return require(full) end
+    local open, err = package.loadlib(own, "luaopen_hyprspoon_native_" .. name)
+    if not open then error(err, 0) end
+    local mod = open(full, own)
+    package.loaded[full] = mod
+    return mod
+end
+
 local function native(name)
     if natives[name] == nil then
         -- macOS refuses a downloaded module still marked as quarantined, but
@@ -439,7 +475,7 @@ local function native(name)
                 or "quarantined by macOS"
             natives[name] = false
         else
-            local ok, mod = pcall(require, "hyprspoon.native." .. name)
+            local ok, mod = pcall(openNative, name, path)
             if ok then
                 natives[name] = mod
             else

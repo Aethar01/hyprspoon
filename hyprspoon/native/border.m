@@ -2304,6 +2304,7 @@ static int l_gc(lua_State *L) {
 }
 
 int luaopen_hyprspoon_native_border(lua_State *L) {
+    luaKeepLoaded((const void *)luaopen_hyprspoon_native_border);
     const char *missing = loadSymbols();
     if (missing) return luaL_error(L, "hyprspoon.native.border: SkyLight has no %s", missing);
 
@@ -2332,6 +2333,8 @@ int luaopen_hyprspoon_native_border(lua_State *L) {
     seenCount = opacityCount = radiusCount = radiusCursor = managedCount = extraCount = askedCount = 0;
     cachedDisplayCount = 0;
     cachedDisplayAt = -10.0;
+    atomic_store(&overviewCheckQueued, false);
+    overviewFollowUps = 0;
     cachedWmPid = 0;
     memset(nonWmPids, 0, sizeof(nonWmPids));
     nonWmCursor = 0;
