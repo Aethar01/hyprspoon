@@ -140,6 +140,13 @@ local ray2 = makeWin(31, "com.raycast.macos", { x = 10, y = 10, w = 960, h = 500
 assert(Fit.isFixedSize(ray2) == true, "fixedAppHint detects new fixed window of same app")
 Fit.forgetFixedSize(ray2)
 assert(Fit.isFixedSize(ray2) == false, "explicit forgetFixedSize clears app hint")
+do
+    -- Asked of every new window before it's placed: no call to its app.
+    local asked = false
+    local plain = setmetatable({ frame = function() asked = true return { x = 0, y = 0, w = 500, h = 400 } end },
+        { __index = ray2 })
+    assert(Fit.isFixedSize(plain) == false and not asked, "no frame read for an app with no fixed-size hint")
+end
 
 -- ---------------------------------------------------------------------------
 -- 2. Pure LayoutFit.judge solver

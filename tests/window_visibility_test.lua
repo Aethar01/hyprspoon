@@ -783,6 +783,54 @@ runIsolated("New window snaps immediately even when SL_EVENT_WINDOW_CREATE prece
     Layout.windowArrivedNow({ id = function() return 3 end, pid = function() return 10 end })
     assert(flushed == 1, "windowArrivedNow does not break an active tab-settle hold")
     Layout.stop()
+
+    -- Ghostty opens a window right over its last one, then cascades it: taken
+    -- for a tab at first, it's placed as soon as it moves off. A tab stays put.
+    local Util = package.loaded["hyprspoon.util"]
+    local over = { x = 10, y = 10, w = 500, h = 400 }
+    local frame = over
+    local old = { id = function() return 5 end, pid = function() return 20 end, frame = function() return over end }
+    local fresh = { id = function() return 6 end, pid = function() return 20 end, frame = function() return frame end }
+    Util.native, Util.pidByID = function() return nil end, {}
+    package.loaded["hyprspoon.tree"].rectFor = function() return nil end
+    Util.managedWindows = function() return { old, fresh } end
+    local function look()
+        local t = timers[#timers]
+        assert(t.delay < 0.02 and not t.stopped, "looks again within a frame or so")
+        t.fn()
+    end
+    flushed = 0
+    assert(Layout.mayBeTab(fresh), "right over a window of its app: may be a tab")
+    Layout.scheduleRetile(false, false)
+    Layout.watchMaybeTab(fresh)
+    look()
+    assert(flushed == 0, "still over it: goes on waiting")
+    -- The old tab leaving from under a new one doesn't make it a window.
+    Util.managedWindows = function() return { fresh } end
+    assert(not Layout.mayBeTab(fresh))
+    look()
+    frame = { x = 10, y = 10, w = 500, h = 430 } -- a tab bar's height
+    look()
+    frame = { x = 10, y = 40, w = 500, h = 400 }
+    look()
+    assert(flushed == 0, "a tab swap goes on waiting for the handoff")
+    Util.managedWindows = function() return { old, fresh } end
+    frame = { x = 40, y = 10, w = 500, h = 400 } -- the display's top allows no more
+    look()
+    assert(flushed == 1, "cascaded: placed at once")
+
+    frame = over
+    Layout.scheduleRetile(false, false, Layout.BSP_TAB_SETTLE)
+    Layout.watchMaybeTab(fresh)
+    frame = { x = 40, y = 40, w = 500, h = 400 }
+    look()
+    assert(flushed == 1, "a tab-settle hold isn't broken")
+
+    Layout.watchMaybeTab(fresh)
+    local watch = timers[#timers]
+    Layout.forget(6)
+    assert(watch.stopped, "a closed window isn't watched")
+    Layout.stop()
 end)
 
 print("Window visibility regression tests passed")

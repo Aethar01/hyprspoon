@@ -1011,18 +1011,21 @@ function M:start(opts)
         if created and id and not S.applied[id] and Layout.markNewWindow then
             Layout.markNewWindow(id)
         end
+        local isNew = not inFilter and win and created
+        local immediateNew = isNew and not Layout.mayBeTab(win)
+        Layout.scheduleRetile(false, immediateNew)
+        if immediateNew and Layout.windowArrivedNow then Layout.windowArrivedNow(win) end
+        if isNew and not immediateNew and Layout.watchMaybeTab then Layout.watchMaybeTab(win) end
         -- macOS often focuses a newly created window before delivering
-        -- windowFocused; light its border ring ahead of the immediate retile so
-        -- captureRetile shows the accent color on frame 0 instead of grey.
+        -- windowFocused: light its ring now, in the retile's pictures too
+        -- (restyleRings; a new window's are unseen until it pops in). After the
+        -- retile, as asking the app for its focus would hold the placing up.
         if created and id and not Spaces.isHidden(id) and S.ffmFocusedID ~= id then
             local fw = Util.focusedWindow and Util.focusedWindow()
             if fw and fw:id() == id then
                 Border.focusing(win)
             end
         end
-        local immediateNew = not inFilter and win and created and not Layout.mayBeTab(win)
-        Layout.scheduleRetile(false, immediateNew)
-        if immediateNew and Layout.windowArrivedNow then Layout.windowArrivedNow(win) end
         Layout.scheduleRecheck()
         if S.overviewOpen and Overview.refresh then Overview.refresh() end
     end
