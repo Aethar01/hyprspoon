@@ -581,7 +581,12 @@ local function unpark(win)
     local Scroll = package.loaded["hyprspoon.scroll"]
     local scrollAway = Scroll and Scroll.isAway and Scroll.isAway(id)
     if scrollAway and Scroll.markUnparked then Scroll.markUnparked(id) end
-    if S.tilingEnabled and not S.autoFloat[id] and uuid and key
+    -- Not classified yet just after a reload: a float the user made then
+    -- still has a tile kept, but no layout will place it.
+    local floats = S.tilingEnabled and S.autoFloat[id]
+    local Float = package.loaded["hyprspoon.float"]
+    if floats == nil and Float and Float.shouldFloat then floats = Float.shouldFloat(win) end
+    if S.tilingEnabled and not floats and uuid and key
        and not (S.untiled and S.untiled[key])
        and (scrollAway or (not behind[n] and active[uuid] == n and inOwnTree
            and not (Layout.isHeld and Layout.isHeld()))) then
@@ -1792,14 +1797,20 @@ function hideEmptyScratchpads()
     end
 end
 
--- A window closed, or left for a full-screen Space or the Dock. It stays
--- pinned (pruned in sync once it's gone for good).
--- A floating group whose shown window has gone shows its next one, which has
--- been parked behind it (tiled groups are the layout's: see reconcileTree).
+-- A group whose shown window has gone shows its next one, which has been
+-- parked behind it. The layout sees to those in its trees (reconcileTree);
+-- a floating group, one in no tree at the moment and one beneath a
+-- scratchpad, which isn't laid out until it's on top, are left to us.
 local function showPromoted()
     local out = {}
     for id in pairs(parked) do
-        if S.autoFloat[id] and Tree.setOf(id) and not isHidden(id) then out[#out + 1] = id end
+        local set, key = Tree.setOf(id)
+        local n = of[id]
+        if set and n and shown[n] and not groupHidden(id) and (S.autoFloat[id] or not key or behind[n]) then
+            local tile = key and set.windowRect
+            if tile then parked[id] = { x = tile.x, y = tile.y, w = tile.w, h = tile.h } end
+            out[#out + 1] = id
+        end
     end
     for _, id in ipairs(out) do
         local win = Util.windowFor(id)
@@ -1807,9 +1818,19 @@ local function showPromoted()
     end
 end
 
+-- A window closed, or left for a full-screen Space or the Dock. It stays
+-- pinned (pruned in sync once it's gone for good).
 function M.forget(id)
     if not id then return end
     local had = of[id] ~= nil or parked[id] ~= nil
+    local n = of[id]
+    -- On show, the retile hands a set's tile on to its next window. Nothing
+    -- lays a hidden workspace out, and its set must not go on being shown by
+    -- a window that's gone: the others would count as behind it for good.
+    if n and (shown[n] == nil or behind[n]) then
+        local set, key = Tree.setOf(id)
+        if set and key then Tree.removeMember(set, id) end
+    end
     of[id], parked[id], pins[id], info[id] = nil, nil, nil, nil
     if not had then return end
     save()
@@ -2150,7 +2171,9 @@ function M.sendWindowToWorkspace(win, n)
     refresh()
     local current = of[id]
     if current == n then return false end
-    local from = (current and displayOf(current)) or pointerUUID()
+    -- One not on a workspace yet may be on any display.
+    local screen = not current and win:screen()
+    local from = (current and displayOf(current)) or (screen and screen:getUUID()) or pointerUUID()
     if not home[n] then home[n] = homeFor(n) end
     local targetUUID = displayOf(n)
     of[id] = n
@@ -2288,8 +2311,9 @@ local function misplaced()
     return out
 end
 
--- Brings windows misplaced() found back: tiles by the caller's retile,
--- others to the middle of their display.
+-- Brings windows misplaced() found back: tiles by the caller's retile (or
+-- straight to their tiles beneath a scratchpad, where none goes), others to
+-- the middle of their display.
 function M.bringIntoView(ids)
     for _, id in ipairs(ids) do
         local n = of[id]
@@ -2298,11 +2322,17 @@ function M.bringIntoView(ids)
         local tiled = S.tilingEnabled and not S.autoFloat[id] and Tree.findByID(id) ~= nil
             and not (S.untiled and S.untiled["ws" .. tostring(n)])
         local win = Util.winByID[id]
-        if screen and not tiled and win and win:id() == id then
+        if screen and not (tiled and not behind[n]) and win and win:id() == id then
             local f, sf = win:frame(), screen:frame()
+            local tile = tiled and Tree.rectFor(id)
+            if tile then
+                f = { x = tile.x, y = tile.y, w = tile.w, h = tile.h }
+            elseif f then
+                f = { x = sf.x + (sf.w - f.w) / 2, y = sf.y + (sf.h - f.h) / 2, w = f.w, h = f.h }
+            end
             if f then
                 settle()
-                Util.setFrame(win, { x = sf.x + (sf.w - f.w) / 2, y = sf.y + (sf.h - f.h) / 2, w = f.w, h = f.h }, 0)
+                Util.setFrame(win, f, 0)
             end
         end
     end

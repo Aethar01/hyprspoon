@@ -391,12 +391,12 @@ for step = 1, 300 do
         filterDropped[id] = nil
         fullScreen[id], S.fullscreen[id], S.offSpace[id] = nil, nil, nil
         Util.unretainWindow(id)
-        Util.forgetManagedWindows() -- in init.lua's order (forgetWindow)
+        Discover.forget(id) -- in init.lua's order (forgetWindow)
+        Util.forgetManagedWindows()
         Tree.forget(id)
         Spaces.forget(id)
         Float.forgetFloat(id)
         Scroll.forget(id)
-        Discover.forget(id)
         Util.winByID[id] = nil
         Util.forgetManagedWindows()
         Layout.tileNow(false)

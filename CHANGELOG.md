@@ -24,7 +24,9 @@ Rebuild the native modules (`make -C hyprspoon/native`) after updating.
   WindowServer any more (25ms at most).
 - Fixed: windows staying parked while another goes into or out of full screen;
   the switcher failing on windows of hidden workspaces; the next window of a
-  floating group staying out of sight when the one shown closes; a group's
+  group staying out of sight when the one shown closes, for floating groups
+  and beneath a scratchpad; floating windows left in the corner on their
+  workspace's first show after a reload; a group's
   shown window left parked when another member is sent to a workspace on show;
   a closing window getting a tile as it empties a scratchpad; full-screen
   windows recorded on a workspace they were sent to; a missed retile after

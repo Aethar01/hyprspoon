@@ -798,7 +798,8 @@ function M:start(opts)
         end
         if Util.unretainWindow then Util.unretainWindow(id) end
         -- First: emptying a scratchpad below lays its display out at once,
-        -- and must not find this window in the list still.
+        -- and must not find this window in the lists still.
+        if Discover.forget then Discover.forget(id) end
         Util.forgetManagedWindows()
         Discover.cancelLayoutCheck(id)
         S.fullscreen[id], S.offSpace[id], S.slots[id] = nil, nil, nil
@@ -814,7 +815,6 @@ function M:start(opts)
         Float.forgetFloat(id)
         StandIn.forget(id)
         Fit.forget(id)
-        if Discover.forget then Discover.forget(id) end
         if Layout.forget then Layout.forget(id) end
         if Scroll.forget then Scroll.forget(id) end
         if Slide.forgetWindow then Slide.forgetWindow(id) end
