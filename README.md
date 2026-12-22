@@ -958,7 +958,11 @@ after updating from source.
 
 ## Troubleshooting
 
-- **Windows stuck in a corner.** See [Getting windows back](#getting-windows-back).
+- **Windows stuck in a corner.** hyprspoon looks for these itself every 20
+  seconds and brings them back (`selfHeal = false` turns that off);
+  `spoon.hyprspoon:doctor(true)` does it at once, and `doctor()` only
+  reports what it finds, with any errors so far. After a crash, see
+  [Getting windows back](#getting-windows-back).
 - **Empty workspaces left behind.** If a close event was missed, the
   native `frames.liveIDs()` query confirms which saved windows have closed.
   Rebuild `frames` if it is missing or outdated. Without this query, or if

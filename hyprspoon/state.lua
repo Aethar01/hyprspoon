@@ -23,6 +23,16 @@ S.defaults = {
     minWidth = 240,
     minHeight = 140,
 
+    -- Floating window stand-ins: keeps floating windows visually in front of
+    -- tiles via a floating overlay panel (live WindowServer capture with
+    -- Screen Recording, or frosted app/title card without) and passes clicks
+    -- straight through to the real floater. Set `float = false` or
+    -- `keepOnTop = false` to disable.
+    float = {
+        keepOnTop = true,
+        cardOnly = false,
+    },
+
     -- Modifiers held while dragging anywhere on a window. Set any to false
     -- to disable that binding.
     mouse = {
@@ -78,9 +88,15 @@ S.defaults = {
     --             windows are on hidden workspaces, and corner-park only
     --             split-workspace or `park = true` apps.
     hideStrategy = "park",
+
     -- What happens if an app hidden by hybrid mode is unhidden externally
     -- (Cmd+Tab, Dock click, notification): "switchToWorkspace" or "rehide".
     unhidePolicy = "switchToWorkspace",
+
+    -- Every 20 seconds, look for windows left out of sight or state left
+    -- stuck, and put them right (see hyprspoon/health.lua). Asks WindowServer
+    -- and our own records, no apps.
+    selfHeal = true,
 
     -- Workspaces with names, after 1 to 10: scratchpads, shown over the
     -- workspace on the display (see hyprspoon/spaces.lua).

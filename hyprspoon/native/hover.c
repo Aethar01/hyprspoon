@@ -30,10 +30,14 @@ typedef struct {
 
 #define MAX_ENTRIES 256
 #define MAX_UNMANAGED 32
+#define MAX_EDGES 32
+#define EDGE_ID_BASE 0xFFFFFF00u
 static Entry entries[MAX_ENTRIES]; // front to back
 static int entryCount = 0;
 static CGRect unmanaged[MAX_UNMANAGED]; // pointer here focuses nothing (PiP)
 static int unmanagedCount = 0;
+static CGRect edges[MAX_EDGES]; // screen-edge scroll trigger zones
+static int edgeCount = 0;
 static bool haveSnapshot = false;
 static double expires = 0;
 static double lastFallback = 0;
@@ -52,7 +56,9 @@ static bool inside(CGPoint p, CGRect r) {
 }
 
 // Focus.snapshotEntryAt: the topmost window under the point, except that a
-// float under it wins over a tile of another app; nothing over PiP.
+// float under it wins over a tile of another app; nothing over PiP. Screen-
+// edge scroll zones win over tiled windows (and outer gaps) so hitting an
+// edge of a full-screen scrolling column always notifies Lua.
 static uint32_t windowAt(CGPoint p) {
     for (int i = 0; i < unmanagedCount; i++) {
         if (inside(p, unmanaged[i])) return 0;
@@ -64,13 +70,16 @@ static uint32_t windowAt(CGPoint p) {
             break;
         }
     }
-    if (!top || top->floating) return top ? top->id : 0;
+    if (top && top->floating) return top->id;
     for (int i = 0; i < entryCount; i++) {
-        if (entries[i].floating && inside(p, entries[i].frame) && entries[i].pid != top->pid) {
+        if (entries[i].floating && inside(p, entries[i].frame) && (!top || entries[i].pid != top->pid)) {
             return entries[i].id;
         }
     }
-    return top->id;
+    for (int i = 0; i < edgeCount; i++) {
+        if (inside(p, edges[i])) return EDGE_ID_BASE + (uint32_t)i;
+    }
+    return top ? top->id : 0;
 }
 
 static void report(CGPoint p) {
@@ -211,6 +220,15 @@ static int l_snapshot(lua_State *L) {
     }
     double ttl = luaL_optnumber(L, 3, 1);
     if (!isfinite(ttl) || ttl < 0) ttl = 0;
+    edgeCount = 0;
+    if (lua_istable(L, 4)) {
+        n = luaL_len(L, 4);
+        for (lua_Integer i = 1; i <= n && edgeCount < MAX_EDGES; i++) {
+            lua_rawgeti(L, 4, i);
+            if (lua_istable(L, -1)) edges[edgeCount++] = readRect(L, lua_gettop(L));
+            lua_pop(L, 1);
+        }
+    }
     expires = monotonicNow() + ttl;
     haveSnapshot = true;
     return 0;
@@ -311,6 +329,7 @@ static int l_gc(lua_State *L) {
 }
 
 int luaopen_hyprspoon_native_hover(lua_State *L) {
+    luaKeepLoaded((const void *)luaopen_hyprspoon_native_hover);
     static const luaL_Reg funcs[] = {
         { "start", l_start },
         { "snapshot", l_snapshot },

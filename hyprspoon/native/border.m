@@ -2108,6 +2108,41 @@ static int l_bar(lua_State *L) {
     return 0;
 }
 
+// flashError(wid): briefly shakes and flashes window `wid`'s ring red to
+// signal a refused layout action (min-size / overlap rollback).
+static int l_flashError(lua_State *L) {
+    uint32_t wid = (uint32_t)luaL_checkinteger(L, 1);
+    if (!wid || !queue) return 0;
+    dispatch_async(queue, ^{
+        Ring *ring = ringFor(wid);
+        if (!ring || !ring->layer) return;
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGFloat errRGBA[4] = { 0.95, 0.28, 0.28, 1.0 };
+        CGColorRef red = CGColorCreate(cs, errRGBA);
+        CGColorSpaceRelease(cs);
+
+        beginChanges();
+        CAKeyframeAnimation *shake = [CAKeyframeAnimation animationWithKeyPath:@"transform.translation.x"];
+        shake.values = @[ @0.0, @(-8.0), @8.0, @(-5.0), @5.0, @(-2.0), @0.0 ];
+        shake.duration = 0.34;
+        shake.removedOnCompletion = YES;
+        [ring->layer addAnimation:shake forKey:@"errorShake"];
+
+        CAKeyframeAnimation *flash = [CAKeyframeAnimation animationWithKeyPath:@"borderColor"];
+        CGColorRef base = ring->layer.borderColor;
+        if (base) {
+            flash.values = @[ (id)red, (id)red, (id)base ];
+            flash.keyTimes = @[ @0.0, @0.65, @1.0 ];
+            flash.duration = 0.48;
+            flash.removedOnCompletion = YES;
+            [ring->layer addAnimation:flash forKey:@"errorFlash"];
+        }
+        commitChanges();
+        CGColorRelease(red);
+    });
+    return 0;
+}
+
 // title(wid, n, text): tab n's title (from 1) in window `wid`'s bar. Only
 // that title is redrawn: no layout, no window changes, no mask snapshot.
 static int l_title(lua_State *L) {
@@ -2269,6 +2304,7 @@ static int l_gc(lua_State *L) {
 }
 
 int luaopen_hyprspoon_native_border(lua_State *L) {
+    luaKeepLoaded((const void *)luaopen_hyprspoon_native_border);
     const char *missing = loadSymbols();
     if (missing) return luaL_error(L, "hyprspoon.native.border: SkyLight has no %s", missing);
 
@@ -2297,6 +2333,8 @@ int luaopen_hyprspoon_native_border(lua_State *L) {
     seenCount = opacityCount = radiusCount = radiusCursor = managedCount = extraCount = askedCount = 0;
     cachedDisplayCount = 0;
     cachedDisplayAt = -10.0;
+    atomic_store(&overviewCheckQueued, false);
+    overviewFollowUps = 0;
     cachedWmPid = 0;
     memset(nonWmPids, 0, sizeof(nonWmPids));
     nonWmCursor = 0;
@@ -2308,6 +2346,7 @@ int luaopen_hyprspoon_native_border(lua_State *L) {
         { "active", l_active },
         { "bar", l_bar },
         { "title", l_title },
+        { "flashError", l_flashError },
         { "watch", l_watch },
         { "previewer", l_previewer },
         { "mask", l_mask },

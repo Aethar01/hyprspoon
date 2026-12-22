@@ -1695,6 +1695,7 @@ static int l_gc(lua_State *L) {
 }
 
 int luaopen_hyprspoon_native_observer(lua_State *L) {
+    luaKeepLoaded((const void *)luaopen_hyprspoon_native_observer);
     luaL_newlib(L, funcs);
 
     lua_newuserdata(L, 1);

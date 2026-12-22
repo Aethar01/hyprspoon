@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+Rebuild the native modules (`make -C hyprspoon/native`) after updating.
+
+- **Layouts that fit**: windows' smallest sizes are learned, splits adjust to
+  them, and a move or resize that can't fit is undone with a red flash.
+- **Floating windows stay on top** of tiles through stand-ins: a live picture
+  (or a card with the app's name) where a tile covers one, which a click
+  passes through.
+- Pointer at a display's edge moves on from a full-width or full-screen
+  column. New windows take focus and their ring at once.
+- **Reloading no longer risks a crash**: native modules stay in memory, as
+  macOS can call into them for a moment after a reload. Rebuilt ones are still
+  picked up by the next reload.
+- **Self-healing** (`selfHeal`, on by default): windows left out of sight and
+  state left stuck are found and put right within half a minute. `doctor()`
+  reports both, and errors so far.
+- An error in one place no longer stops the rest: stopping, quitting and
+  window events go on, windows are always brought back on quitting, and the
+  first error is shown on screen.
+- Clicking a tile under a floating window can't be held up by a busy
+  WindowServer any more (25ms at most).
+- Fixed: windows staying parked while another goes into or out of full screen;
+  the switcher failing on windows of hidden workspaces; the next window of a
+  group staying out of sight when the one shown closes, for floating groups
+  and beneath a scratchpad; floating windows left in the corner on their
+  workspace's first show after a reload; a group's
+  shown window left parked when another member is sent to a workspace on show;
+  a closing window getting a tile as it empties a scratchpad; full-screen
+  windows recorded on a workspace they were sent to; a missed retile after
+  waking; the check after `closeWindow` and clicks passed to floating windows
+  sometimes lost.
+
 ## 0.7.0 (2026-12-16)
 
 Rebuild the native modules (`make -C hyprspoon/native`) after updating: this

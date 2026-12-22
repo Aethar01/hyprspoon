@@ -175,7 +175,8 @@ function M.rebuild(key, tree, valid)
             local leaf = Tree.leaf(shown or back[1])
             leaf.pseudo = leaf.pseudo or node.pseudo
             leaf.columnWidth, leaf.fullWidth = node.columnWidth, node.fullWidth
-            leaf.fullScreen = node.fullScreen
+            -- `filled` is what unreleased builds called it.
+            leaf.fullScreen = node.fullScreen or node.filled
             leaf.windowHeight, leaf.solo = node.windowHeight, node.solo
             if node.members and (#back > 1 or node.kind == "group") then
                 leaf.members, leaf.kind = back, node.kind
@@ -210,7 +211,8 @@ function M.rebuild(key, tree, valid)
             if leaf then
                 leaf.pseudo = leaf.pseudo or old.pseudo
                 leaf.columnWidth, leaf.fullWidth = old.columnWidth, old.fullWidth
-                leaf.fullScreen = old.fullScreen
+                -- `filled` is what unreleased builds called it.
+                leaf.fullScreen = old.fullScreen or old.filled
                 leaf.windowHeight, leaf.solo = old.windowHeight, old.solo
                 if old.members and (#rest > 1 or old.kind == "group") then
                     leaf.members, leaf.kind = rest, old.kind

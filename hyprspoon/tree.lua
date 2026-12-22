@@ -102,6 +102,14 @@ do
     local savedBoot = hs.settings.get(TREES_BOOT_KEY)
     if type(savedBoot) == "number" and math.abs(savedBoot - bootTime) < 120 then
         S.trees = hs.settings.get(TREES_KEY) or {}
+        -- Unreleased builds saved a scrolling window's full screen as `filled`.
+        local function migrate(node)
+            if type(node) ~= "table" then return end
+            if node.filled then node.fullScreen, node.filled = true, nil end
+            migrate(node.a)
+            migrate(node.b)
+        end
+        for _, tree in pairs(S.trees) do migrate(tree) end
         S.maximized = hs.settings.get(MAXIMIZED_KEY) or {}
         S.untiled = hs.settings.get(UNTILED_KEY) or {}
         S.filled = hs.settings.get(FILLED_KEY) or {}
@@ -143,8 +151,42 @@ local function stripTree(node)
     return {
         split = node.split,
         ratio = node.ratio,
+        userRatio = node.userRatio or nil,
+        userPin = node.userPin or nil,
         a = stripTree(node.a),
         b = stripTree(node.b),
+    }
+end
+
+local function copyRect(r)
+    if not r then return nil end
+    return { x = r.x, y = r.y, w = r.w, h = r.h }
+end
+
+-- Deep copy of a live tree (preserves rects and metadata for transactional
+-- candidate solving and rollback without mutating S.trees).
+local function cloneTree(node)
+    if not node then return nil end
+    if node.windowID ~= nil then
+        local out = stripLeaf(node)
+        if node.pseudo then out.pseudo = { w = node.pseudo.w, h = node.pseudo.h } end
+        out.rect = copyRect(node.rect)
+        out.windowRect = copyRect(node.windowRect)
+        out.fullRect = copyRect(node.fullRect)
+        out.pseudoRect = copyRect(node.pseudoRect)
+        out.groupInset = node.groupInset
+        out.lastSeenFrame = node.lastSeenFrame
+        return out
+    end
+    return {
+        split = node.split,
+        ratio = node.ratio,
+        userRatio = node.userRatio,
+        userPin = node.userPin,
+        autoPin = node.autoPin,
+        rect = copyRect(node.rect),
+        a = cloneTree(node.a),
+        b = cloneTree(node.b),
     }
 end
 
@@ -978,6 +1020,7 @@ local function moveSplit(node, edge, pos)
     end
 
     node.ratio = clampRatio((first + 0.5) / usable)
+    node.userRatio = true
     first = math.floor(usable * node.ratio)
     keepSplits(node.a, horizontal, origin, first)
     keepSplits(node.b, horizontal, origin + first + gap, usable - first)
@@ -988,6 +1031,7 @@ end
 local function balance(node)
     if not node or isLeaf(node) then return end
     node.ratio = 0.5
+    node.userRatio = nil
     balance(node.a)
     balance(node.b)
 end
@@ -1035,6 +1079,7 @@ M.bootTime = bootTime
 M.saveTreesNow = saveTreesNow
 M.saveTrees = saveTrees
 M.leaf = bspLeaf
+M.clone = cloneTree
 M.pseudoRect = pseudoRect
 M.isLeaf = isLeaf
 M.treeContains = treeContains

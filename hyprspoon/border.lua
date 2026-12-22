@@ -94,12 +94,19 @@ end
 function M.suspend(on)
     suspended = on
     require("hyprspoon.groupbar").suspend("overview", on)
+    local StandIn = package.loaded["hyprspoon.standin"]
+    if StandIn and StandIn.suspend then StandIn.suspend("overview", on) end
     if native then native.set(onShow()) end
 end
 
 -- No window has focus: every ring goes inactive.
 local function hide()
     if native then native.focus(nil, fade(), barFade()) end
+    local Slide = package.loaded["hyprspoon.slide"]
+    if Slide and Slide.restyleRings then
+        local act, inact = M.ringColors()
+        if act or inact then Slide.restyleRings(nil, act, inact) end
+    end
 end
 
 -- Draws the group bar `spec` above window `id` in its ring's window (nil
@@ -117,6 +124,17 @@ end
 -- Retitles tab `n` of window `id`'s bar; nothing else is redrawn.
 function M.title(id, n, text)
     if native and barred[id] then native.title(id, n, text) end
+end
+
+-- Flashes and shakes window `id`'s ring red to indicate a refused layout
+-- action, optionally showing a brief refusal reason.
+function M.flashError(id, message)
+    if native and native.flashError and id then
+        native.flashError(id)
+    end
+    if message and message ~= "" and hs and hs.alert and hs.alert.show then
+        hs.alert.show(message, 1.0)
+    end
 end
 
 -- For hyprspoon.native.frames' drags: shows each frame in the window's ring as the
@@ -151,16 +169,24 @@ local unfocusCheck = hs.timer.delayed.new(0.05, function()
     if not win or win:id() ~= id then hide() end
 end)
 
--- Focus went to `win`, or we asked for it.
+-- Focus went to `win`, or we asked for it. A scrolled-away window is about
+-- to be revealed (and `onShow()` already withholds its ring while away), so
+-- keep it active rather than clearing focus while captureRetile is still in
+-- flight.
 function M.focused(win)
     if not native then return end
     unfocusCheck:stop()
     local id = win and win:id()
-    if not id or Spaces.isHidden(id) or (Scroll.isAway(id) and not (Scroll.isComing and Scroll.isComing(id))) then
+    if not id or Spaces.isHidden(id) then
         hide()
         return
     end
     native.focus(id, fade(), barFade())
+    local Slide = package.loaded["hyprspoon.slide"]
+    if Slide and Slide.restyleRings then
+        local act, inact = M.ringColors()
+        if act or inact then Slide.restyleRings(id, act, inact) end
+    end
 end
 
 -- We're about to focus `win`, after a retile that may show it in pictures
@@ -171,7 +197,14 @@ end
 function M.focusing(win)
     unfocusCheck:stop()
     local id = native and win and win:id()
-    if id then native.focus(id, fade(), barFade()) end
+    if id then
+        native.focus(id, fade(), barFade())
+        local Slide = package.loaded["hyprspoon.slide"]
+        if Slide and Slide.restyleRings then
+            local act, inact = M.ringColors()
+            if act or inact then Slide.restyleRings(id, act, inact) end
+        end
+    end
 end
 
 function M.unfocused(win)
@@ -190,6 +223,13 @@ local function rgba(color, fallback)
     local rgb = color and hs.drawing.color.asRGB(type(color) == "string" and { hex = color } or color)
     if not rgb then return fallback or { 0, 0, 0, 0 } end
     return { rgb.red, rgb.green, rgb.blue, rgb.alpha or 1 }
+end
+
+-- Configured active and inactive ring RGBA tables, or nil when borders are off.
+function M.ringColors()
+    if not native or suspended or not S.cfg.border then return nil, nil end
+    local cfg = style()
+    return cfg.active and rgba(cfg.active) or nil, cfg.inactive and rgba(cfg.inactive) or nil
 end
 
 -- The ring window `win` has now, for pictures of it that hide the real one

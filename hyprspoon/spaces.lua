@@ -91,9 +91,32 @@ local pinned = {} -- window id -> true for a window pinned to every workspace of
 local under = {}  -- screen UUID -> numbered workspace beneath the named one it shows
 local hiddenApps = {} -- pid -> true for apps hidden by hybrid workspace hiding
 local unhidingPids = {} -- pid -> timestamp when sync() requested app:unhide()
+local recentlyUnhid = {} -- pid -> timestamp when windowVisible cleared unhidingPids
 local pendingUnhideFocus = nil -- { ws = n, warp = bool, at = ts, target = id } while waiting on async unhide
 local pendingUnhideTimer = nil
 local unhideWatcher = nil
+local unhideSwitchTimers = {} -- pid -> timer deferring workspace switch on external unhide
+local suppressSwitchForPid = {} -- pid -> timestamp until which focusedParked ignores pid
+local parkHiddenWindowsOfPid -- forward declaration for M.place / M.focusedParked
+
+local function focusClaimedWindow(win)
+    if not win then return end
+    if Focus and Focus.focus then
+        Focus.focus(win)
+    elseif win.focus then
+        win:focus()
+    end
+end
+
+local function claimExternalUnhide(pid, newWin)
+    if unhideSwitchTimers[pid] then
+        unhideSwitchTimers[pid]:stop()
+        unhideSwitchTimers[pid] = nil
+    end
+    suppressSwitchForPid[pid] = hs.timer.secondsSinceEpoch() + 0.6
+    if parkHiddenWindowsOfPid then parkHiddenWindowsOfPid(pid) end
+    if newWin then focusClaimedWindow(newWin) end
+end
 
 local function isUnhiding(id)
     local pid = id and Util.pidByID and Util.pidByID[id]
@@ -492,6 +515,12 @@ local function nativeBackground(id)
     return true
 end
 
+-- A native full-screen window is on a Space of its own: it can't be moved,
+-- and belongs to no workspace until it's back.
+local function onOwnSpace(id)
+    return id ~= nil and S.fullscreen ~= nil and S.fullscreen[id] == true
+end
+
 local function forgetScroll(id)
     local Scroll = package.loaded["hyprspoon.scroll"]
     if Scroll and Scroll.forget then Scroll.forget(id) end
@@ -552,7 +581,12 @@ local function unpark(win)
     local Scroll = package.loaded["hyprspoon.scroll"]
     local scrollAway = Scroll and Scroll.isAway and Scroll.isAway(id)
     if scrollAway and Scroll.markUnparked then Scroll.markUnparked(id) end
-    if S.tilingEnabled and not S.autoFloat[id] and uuid and key
+    -- Not classified yet just after a reload: a float the user made then
+    -- still has a tile kept, but no layout will place it.
+    local floats = S.tilingEnabled and S.autoFloat[id]
+    local Float = package.loaded["hyprspoon.float"]
+    if floats == nil and Float and Float.shouldFloat then floats = Float.shouldFloat(win) end
+    if S.tilingEnabled and not floats and uuid and key
        and not (S.untiled and S.untiled[key])
        and (scrollAway or (not behind[n] and active[uuid] == n and inOwnTree
            and not (Layout.isHeld and Layout.isHeld()))) then
@@ -738,22 +772,36 @@ local function sync(force, keepScratchpads)
 
     local desiredHidePIDs, desiredParkIDs = classifyHide(records, strategy)
 
+    local changed = 0 -- windows parked, brought back or unhidden
+
     -- Step A: Unhide apps that now have visible windows BEFORE unparking/tiling.
     local unhidAny = false
     local unhidPids = {}
     local nowUnhide = hs.timer.secondsSinceEpoch()
+    local Scroll = package.loaded["hyprspoon.scroll"]
     for pid in pairs(hiddenApps) do
         if not desiredHidePIDs[pid] then
             if setAppHidden(pid, false) then
                 unhidingPids[pid] = nowUnhide
+                recentlyUnhid[pid] = nil
             end
             hiddenApps[pid] = nil
             unhidPids[pid] = true
             unhidAny = true
+            changed = changed + 1
+            if Discover.noteUnhidden then Discover.noteUnhidden(pid) end
+            if Scroll and Scroll.markUnparked then
+                for id in pairs(of) do
+                    if (Util.pidByID and Util.pidByID[id]) == pid then Scroll.markUnparked(id) end
+                end
+            end
         end
     end
     for pid, at in pairs(unhidingPids) do
         if nowUnhide - at > 0.6 then unhidingPids[pid] = nil end
+    end
+    for pid, at in pairs(recentlyUnhid) do
+        if nowUnhide - at > 0.6 then recentlyUnhid[pid] = nil end
     end
     if unhidAny then
         -- macOS can clamp off-screen / hanging frames on unhide, so drop cached
@@ -775,10 +823,12 @@ local function sync(force, keepScratchpads)
         if n then
             if desiredParkIDs[id] then
                 if force or not parked[id] then
+                    if not parked[id] then changed = changed + 1 end
                     park(win, n)
                 end
             else
                 if parked[id] then
+                    changed = changed + 1
                     unpark(win)
                 end
                 -- If this window belongs to an app we're about to hide, drop its border cleanly.
@@ -818,6 +868,7 @@ local function sync(force, keepScratchpads)
     forgetEmpty()
     Focus.invalidateWindowCache()
     save()
+    return changed
 end
 
 -- ---------------------------------------------------------------------------
@@ -1106,13 +1157,17 @@ function M.consumeUnhiding(win)
     local id = win and win:id()
     local pid = (id and Util.pidByID and Util.pidByID[id]) or (win and win.pid and win:pid())
     if not (id and pid) then return false end
-    local at = unhidingPids[pid]
-    if not at then return false end
     local now = hs.timer.secondsSinceEpoch()
-    if now - at > 0.6 then
+    local at = unhidingPids[pid]
+    if at then
         unhidingPids[pid] = nil
-        return false
+        if now - at > 0.6 then return false end
+        recentlyUnhid[pid] = now
+    else
+        local recent = recentlyUnhid[pid]
+        if not recent or now - recent > 0.15 then return false end
     end
+    if Discover.noteUnhidden then Discover.noteUnhidden(pid) end
     local n = of[id]
     if not (n and shown[n] and not groupHidden(id)) then return false end
     S.applied[id] = nil
@@ -1370,7 +1425,7 @@ function M.moveToWorkspaceSilent(n)
     claimAll()
 
     local id = win:id()
-    if not id then return end
+    if not id or onOwnSpace(id) then return end
     local current = of[id]
     if current == n then return end
     local from = (current and shown[current]) or pointerUUID()
@@ -1610,6 +1665,15 @@ function M.place(win, force)
     if id and nativeBackground(id) then parked[id] = nil return end
     local n = id and follow(id)
     if not n then
+        -- If this brand-new window belongs to an app that just externally
+        -- unhid from another workspace, claim it immediately instead of
+        -- waiting out the unhide fallback timer.
+        if id then
+            local pid = (Util.pidByID and Util.pidByID[id]) or (win.pid and win:pid())
+            if pid and unhideSwitchTimers[pid] then
+                claimExternalUnhide(pid, win)
+            end
+        end
         -- A pin returning from minimize or full screen rejoins its display.
         -- With tiling off nothing else claims a new window straight away;
         -- one a rule sends to a workspace shouldn't wait for a switch.
@@ -1645,11 +1709,35 @@ function M.focusedParked(win)
     local id = win and win:id()
     if not id then return end
     local now = hs.timer.secondsSinceEpoch()
+    local pid = (Util.pidByID and Util.pidByID[id]) or (win.pid and win:pid())
+    if pid and (unhideSwitchTimers[pid] or (suppressSwitchForPid[pid] or 0) > now) then
+        return
+    end
     local going = Focus.goneBefore(win)
     if going or now - lastSwitch < 0.5 or now - S.lastGoneTime < 1 then
         local n = active[pointerUUID()]
         if n then focusWorkspace(n, false, going) end
         return
+    end
+    -- If this app just opened a brand-new window (not yet in `of`, or already
+    -- claimed on a shown workspace), macOS briefly focusing its old parked
+    -- window must not yank us away from the current workspace.
+    if pid then
+        local app = win.application and win:application()
+        local appWins = app and app.allWindows and app:allWindows() or {}
+        for _, aw in ipairs(appWins) do
+            local aid = aw and aw.id and aw:id()
+            if aid and aid ~= id and (not of[aid] or shown[of[aid]])
+               and (not aw.isStandard or aw:isStandard()) then
+                suppressSwitchForPid[pid] = now + 0.6
+                if of[id] and not shown[of[id]] and not parked[id] then
+                    park(win, of[id])
+                    save()
+                end
+                focusClaimedWindow(aw)
+                return
+            end
+        end
     end
     local leaf, key
     if Tree.setOf then leaf, key = Tree.setOf(id) end
@@ -1709,15 +1797,45 @@ function hideEmptyScratchpads()
     end
 end
 
+-- A group whose shown window has gone shows its next one, which has been
+-- parked behind it. The layout sees to those in its trees (reconcileTree);
+-- a floating group, one in no tree at the moment and one beneath a
+-- scratchpad, which isn't laid out until it's on top, are left to us.
+local function showPromoted()
+    local out = {}
+    for id in pairs(parked) do
+        local set, key = Tree.setOf(id)
+        local n = of[id]
+        if set and n and shown[n] and not groupHidden(id) and (S.autoFloat[id] or not key or behind[n]) then
+            local tile = key and set.windowRect
+            if tile then parked[id] = { x = tile.x, y = tile.y, w = tile.w, h = tile.h } end
+            out[#out + 1] = id
+        end
+    end
+    for _, id in ipairs(out) do
+        local win = Util.windowFor(id)
+        if win then unpark(win) end
+    end
+end
+
 -- A window closed, or left for a full-screen Space or the Dock. It stays
 -- pinned (pruned in sync once it's gone for good).
 function M.forget(id)
     if not id then return end
     local had = of[id] ~= nil or parked[id] ~= nil
+    local n = of[id]
+    -- On show, the retile hands a set's tile on to its next window. Nothing
+    -- lays a hidden workspace out, and its set must not go on being shown by
+    -- a window that's gone: the others would count as behind it for good.
+    if n and (shown[n] == nil or behind[n]) then
+        local set, key = Tree.setOf(id)
+        if set and key then Tree.removeMember(set, id) end
+    end
     of[id], parked[id], pins[id], info[id] = nil, nil, nil, nil
     if not had then return end
     save()
     hideEmptyScratchpads()
+    showPromoted()
 end
 
 -- Displays came or went: workspaces of a missing display move to the
@@ -2049,15 +2167,19 @@ function M.sendWindowToWorkspace(win, n)
     n = number(n)
     if not n or not win then return false end
     local id = win:id()
-    if not id then return false end
+    if not id or onOwnSpace(id) then return false end
     refresh()
     local current = of[id]
     if current == n then return false end
-    local from = (current and displayOf(current)) or pointerUUID()
+    -- One not on a workspace yet may be on any display.
+    local screen = not current and win:screen()
+    local from = (current and displayOf(current)) or (screen and screen:getUUID()) or pointerUUID()
     if not home[n] then home[n] = homeFor(n) end
     local targetUUID = displayOf(n)
     of[id] = n
     forgetScroll(id)
+    local set = Tree.setOf(id)
+    local front = set and set.windowID
     bringMembers(id, n)
     if current then
         local oldKey = "ws" .. tostring(current)
@@ -2078,6 +2200,11 @@ function M.sendWindowToWorkspace(win, n)
             win:moveToScreen(connected[shown[n]], false, true, 0)
         end
         if parked[id] then unpark(win) end
+        -- Its set comes along, showing another of the windows.
+        if front and front ~= id and of[front] == n and parked[front] then
+            local shownWin = Util.windowFor(front)
+            if shownWin then unpark(shownWin) end
+        end
     else
         pinned[id] = nil
         park(win, n)
@@ -2147,15 +2274,79 @@ function M.applyRule(win, rule)
     return changed
 end
 
+-- Puts every window back where its workspace has it. Returns how many were
+-- somewhere else; above 0, the caller should retile.
 function M.reconcile()
     refresh()
-    sync(true)
+    local changed = sync(true)
     local Scroll = package.loaded["hyprspoon.scroll"]
     if Scroll and Scroll.onWorkspaceShow then
         for _, n in pairs(active) do
-            Scroll.onWorkspaceShow("ws" .. tostring(n))
+            changed = changed + (Scroll.onWorkspaceShow("ws" .. tostring(n)) or 0)
         end
     end
+    return changed
+end
+
+-- Windows on show by our account that WindowServer has in a parking corner:
+-- a move that was lost, or an app that put its window back there.
+local function misplaced()
+    local frames = Util.native and Util.native("frames")
+    if not (frames and frames.bounds) then return {} end
+    local Scroll = package.loaded["hyprspoon.scroll"]
+    local ids, uuids = {}, {}
+    for id, n in pairs(of) do
+        local uuid = shown[n]
+        if uuid and connected[uuid] and not parked[id] and not groupHidden(id) and not nativeBackground(id)
+           and not (S.fullscreen and S.fullscreen[id]) and not (S.offSpace and S.offSpace[id])
+           and not (Scroll and Scroll.isAway and Scroll.isAway(id)) then
+            ids[#ids + 1], uuids[id] = id, uuid
+        end
+    end
+    local out = {}
+    for id, f in pairs(#ids > 0 and frames.bounds(ids) or {}) do
+        if inCorner(f, parkPoint(uuids[id], f), uuids[id]) then out[#out + 1] = id end
+    end
+    table.sort(out)
+    return out
+end
+
+-- Brings windows misplaced() found back: tiles by the caller's retile (or
+-- straight to their tiles beneath a scratchpad, where none goes), others to
+-- the middle of their display.
+function M.bringIntoView(ids)
+    for _, id in ipairs(ids) do
+        local n = of[id]
+        local screen = n and shown[n] and connected[shown[n]]
+        S.applied[id], S.windowInfo[id] = nil, nil
+        local tiled = S.tilingEnabled and not S.autoFloat[id] and Tree.findByID(id) ~= nil
+            and not (S.untiled and S.untiled["ws" .. tostring(n)])
+        local win = Util.winByID[id]
+        if screen and not (tiled and not behind[n]) and win and win:id() == id then
+            local f, sf = win:frame(), screen:frame()
+            local tile = tiled and Tree.rectFor(id)
+            if tile then
+                f = { x = tile.x, y = tile.y, w = tile.w, h = tile.h }
+            elseif f then
+                f = { x = sf.x + (sf.w - f.w) / 2, y = sf.y + (sf.h - f.h) / 2, w = f.w, h = f.h }
+            end
+            if f then
+                settle()
+                Util.setFrame(win, f, 0)
+            end
+        end
+    end
+end
+
+-- A tab behind the one its set shows has no window of its own on screen.
+local function backgroundTab(id)
+    if nativeBackground(id) then return true end
+    local set = Tree.setOf(id)
+    if not set or set.windowID == id then return false end
+    for _, tab in ipairs(Tree.tabsOf(set, set.windowID) or {}) do
+        if tab == id then return true end
+    end
+    return false
 end
 
 -- Diagnostic snapshot for spoon.hyprspoon:doctor().
@@ -2165,13 +2356,14 @@ function M.diagnostics()
     for id in pairs(parked) do
         parkedCount = parkedCount + 1
         local n = of[id]
-        if n and shown[n] and not groupHidden(id) then
+        if n and shown[n] and not groupHidden(id) and not backgroundTab(id) and not onOwnSpace(id) then
             stranded[#stranded + 1] = id
         end
     end
     table.sort(stranded)
     return {
         strandedParked = stranded,
+        misplaced = misplaced(),
         parkedCount = parkedCount,
         workspaceCount = wsCount,
     }
@@ -2191,6 +2383,40 @@ function M.currentWorkspace()
     return uuid and active[uuid] or nil
 end
 
+-- Pure helper: decides whether an external app unhide should switch to the
+-- app's hidden workspace ("switch") or stay on the current workspace and park
+-- its old hidden windows ("stayAndPark") because a brand-new window appeared.
+local function decideExternalUnhide(beforeIDs, currentAppWindowIDs, ofMap, shownMap)
+    for _, wid in ipairs(currentAppWindowIDs or {}) do
+        if wid and (not beforeIDs[wid] or (ofMap[wid] and shownMap[ofMap[wid]])) then
+            return "stayAndPark"
+        end
+    end
+    for wid, ws in pairs(ofMap or {}) do
+        if not beforeIDs[wid] and shownMap[ws] then
+            -- Handled via currentAppWindowIDs when pid matches; keep pure check simple.
+        end
+    end
+    return "switch"
+end
+
+M._decideExternalUnhide = decideExternalUnhide
+
+parkHiddenWindowsOfPid = function(pid)
+    local parkedAny = false
+    for id, n in pairs(of) do
+        local wPid = Util.pidByID and Util.pidByID[id]
+        if wPid == pid and (not shown[n] or behind[n]) and not pinned[id] and not parked[id] then
+            local win = (Util.winByID and Util.winByID[id]) or (Util.windowFor and Util.windowFor(id))
+            if win and (not win.id or win:id() == id) then
+                park(win, n)
+                parkedAny = true
+            end
+        end
+    end
+    if parkedAny then save() end
+end
+
 function M.start()
     lastScreenSig = screenSignature()
     refresh()
@@ -2203,31 +2429,65 @@ function M.start()
             -- Ignore unhides triggered during our own switch settle window.
             if hs.timer.secondsSinceEpoch() < (lastSwitch + 0.45) then return end
             hiddenApps[pid] = nil
-            local policy = (S.cfg and S.cfg.unhidePolicy) or "switchToWorkspace"
-            if policy == "rehide" then
-                setAppHidden(pid, true)
-                hiddenApps[pid] = true
-                return
-            end
-            -- Switch to the MRU workspace holding a window of this app.
-            local targetWS = nil
-            for _, id in ipairs(Util.focusHistory or {}) do
-                if (Util.pidByID and Util.pidByID[id]) == pid and of[id] then
-                    targetWS = of[id]
-                    break
+
+            -- Snapshot this app's known window IDs before checking whether a new
+            -- window caused the unhide (e.g. Option+Return / AppleScript new
+            -- window / open -a while the app was hidden on another workspace).
+            local beforeIDs = {}
+            for id in pairs(of) do
+                if (Util.pidByID and Util.pidByID[id]) == pid then
+                    beforeIDs[id] = true
                 end
             end
-            if not targetWS then
-                for id, n in pairs(of) do
-                    if (Util.pidByID and Util.pidByID[id]) == pid then
-                        targetWS = n
+
+            local function resolveUnhide()
+                unhideSwitchTimers[pid] = nil
+                local appWinIDs, newWin = {}, nil
+                local appWins = app.allWindows and app:allWindows() or {}
+                for _, aw in ipairs(appWins) do
+                    local aid = aw and aw.id and aw:id()
+                    if aid and (not aw.isStandard or aw:isStandard()) then
+                        appWinIDs[#appWinIDs + 1] = aid
+                        if not beforeIDs[aid] or (of[aid] and shown[of[aid]]) then
+                            newWin = newWin or aw
+                        end
+                    end
+                end
+                local decision = decideExternalUnhide(beforeIDs, appWinIDs, of, shown)
+                if decision == "stayAndPark" then
+                    claimExternalUnhide(pid, newWin)
+                    return
+                end
+
+                local policy = (S.cfg and S.cfg.unhidePolicy) or "switchToWorkspace"
+                if policy == "rehide" then
+                    setAppHidden(pid, true)
+                    hiddenApps[pid] = true
+                    return
+                end
+                -- Switch to the MRU workspace holding a window of this app.
+                local targetWS = nil
+                for _, id in ipairs(Util.focusHistory or {}) do
+                    if (Util.pidByID and Util.pidByID[id]) == pid and of[id] then
+                        targetWS = of[id]
                         break
                     end
                 end
+                if not targetWS then
+                    for id, n in pairs(of) do
+                        if (Util.pidByID and Util.pidByID[id]) == pid then
+                            targetWS = n
+                            break
+                        end
+                    end
+                end
+                if targetWS and not shown[targetWS] then
+                    M.gotoWorkspace(targetWS)
+                end
             end
-            if targetWS and not shown[targetWS] then
-                M.gotoWorkspace(targetWS)
-            end
+
+            if unhideSwitchTimers[pid] then unhideSwitchTimers[pid]:stop() end
+            unhideSwitchTimers[pid] = hs.timer.doAfter(0.08, resolveUnhide)
         end):start()
     end
 end
@@ -2237,7 +2497,13 @@ function M.stop()
     lastScreenSig = nil
     S.spaceFocusWin = nil
     unhidingPids = {}
+    recentlyUnhid = {}
     stopPendingUnhideFocus()
+    suppressSwitchForPid = {}
+    for pid, t in pairs(unhideSwitchTimers) do
+        if t then t:stop() end
+        unhideSwitchTimers[pid] = nil
+    end
     if unhideWatcher then unhideWatcher:stop() unhideWatcher = nil end
     if ruleSwitchTimer then ruleSwitchTimer:stop() ruleSwitchTimer = nil end
     if saveTimer or next(active) then saveNow() end

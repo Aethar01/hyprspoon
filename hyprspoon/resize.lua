@@ -126,23 +126,31 @@ local function resizePercent(win, xPct, yPct)
         { pct = yPct, split = "horizontal", pos = r.y, size = r.h, before = "top",  after = "bottom" },
     }
 
-    for _, axis in ipairs(axes) do
-        if axis.pct ~= 0 then
-            local delta = axis.size * axis.pct / 100
-            for _, step in ipairs(path) do
-                if step.node.split == axis.split and step.node.rect then
-                    if step.branch == "a" then
-                        Tree.moveSplit(step.node, axis.after, axis.pos + axis.size + delta)
-                    else
-                        Tree.moveSplit(step.node, axis.before, axis.pos + delta)
+    local function applyResize()
+        for _, axis in ipairs(axes) do
+            if axis.pct ~= 0 then
+                local delta = axis.size * axis.pct / 100
+                for _, step in ipairs(path) do
+                    if step.node.split == axis.split and step.node.rect then
+                        if step.branch == "a" then
+                            Tree.moveSplit(step.node, axis.after, axis.pos + axis.size + delta)
+                        else
+                            Tree.moveSplit(step.node, axis.before, axis.pos + delta)
+                        end
+                        break
                     end
-                    break
                 end
             end
         end
     end
 
-    Layout.tileNow(false, Tree.keyUUID(key))
+    local run = Layout.runUserMutation
+    if run then
+        run({ key }, applyResize, { focusID = win:id(), onlyScreenUUID = Tree.keyUUID(key) })
+    else
+        applyResize()
+        Layout.tileNow(false, Tree.keyUUID(key))
+    end
     return true
 end
 

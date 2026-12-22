@@ -42,11 +42,16 @@
 #include <unistd.h>
 
 #include "frames.h"
+#include "luacall.h"
 #include "skylight.h"
 
 extern AXError _AXUIElementGetWindow(AXUIElementRef, CGWindowID *);
 static int (*slMainConnection)(void) = NULL;
 static CGError (*slGetWindowBounds)(int, uint32_t, CGRect *) = NULL;
+static CFTypeRef (*slWindowQueryWindows)(int, CFArrayRef, int) = NULL;
+static CFTypeRef (*slWindowQueryResultCopyWindows)(CFTypeRef) = NULL;
+static bool (*slWindowIteratorAdvance)(CFTypeRef) = NULL;
+static void (*slWindowIteratorGetConstraints)(CFTypeRef, CGSize *, CGSize *, CGSize *) = NULL;
 
 static double now(void) {
     return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
@@ -746,6 +751,118 @@ static int l_bounds(lua_State *L) {
     return 1;
 }
 
+// constraints({wid, ...}): {[wid] = {minW=, minH=, maxW=, maxH=, prefW=, prefH=, fixed=}}
+// from WindowServer's declared size limits (SLSWindowIteratorGetConstraints).
+// Returns nil if SkyLight constraint symbols are absent.
+static int l_constraints(lua_State *L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    if (!slMainConnection || !slWindowQueryWindows || !slWindowQueryResultCopyWindows
+        || !slWindowIteratorAdvance || !slWindowIteratorGetConstraints) {
+        lua_pushnil(L);
+        return 1;
+    }
+    int connection = slMainConnection();
+    lua_Integer n = luaL_len(L, 1);
+    lua_createtable(L, 0, (int)(n > 0 ? n : 0));
+    for (lua_Integer i = 1; i <= n; i++) {
+        lua_rawgeti(L, 1, i);
+        uint32_t wid = (uint32_t)lua_tointeger(L, -1);
+        lua_pop(L, 1);
+        if (!wid) continue;
+        CFArrayRef ids = slWindowList(wid);
+        CFTypeRef query = slWindowQueryWindows(connection, ids, 1);
+        CFRelease(ids);
+        if (!query) continue;
+        CFTypeRef iter = slWindowQueryResultCopyWindows(query);
+        CFRelease(query);
+        if (!iter) continue;
+        if (slWindowIteratorAdvance(iter)) {
+            CGSize minS = CGSizeZero, maxS = CGSizeZero, prefS = CGSizeZero;
+            slWindowIteratorGetConstraints(iter, &minS, &maxS, &prefS);
+            bool minOk = isfinite(minS.width) && isfinite(minS.height);
+            bool maxOk = isfinite(maxS.width) && isfinite(maxS.height);
+            bool prefOk = isfinite(prefS.width) && isfinite(prefS.height);
+            if (minOk) {
+                bool fixed = maxOk && minS.width > 1 && minS.height > 1
+                    && fabs(maxS.width - minS.width) < 1.0
+                    && fabs(maxS.height - minS.height) < 1.0;
+                lua_createtable(L, 0, 7);
+                lua_pushnumber(L, minS.width);
+                lua_setfield(L, -2, "minW");
+                lua_pushnumber(L, minS.height);
+                lua_setfield(L, -2, "minH");
+                lua_pushnumber(L, maxOk ? maxS.width : 0);
+                lua_setfield(L, -2, "maxW");
+                lua_pushnumber(L, maxOk ? maxS.height : 0);
+                lua_setfield(L, -2, "maxH");
+                lua_pushnumber(L, prefOk ? prefS.width : 0);
+                lua_setfield(L, -2, "prefW");
+                lua_pushnumber(L, prefOk ? prefS.height : 0);
+                lua_setfield(L, -2, "prefH");
+                lua_pushboolean(L, fixed);
+                lua_setfield(L, -2, "fixed");
+                lua_rawseti(L, -2, (lua_Integer)wid);
+            }
+        }
+        CFRelease(iter);
+    }
+    return 1;
+}
+
+// stacking(): front-to-back array of on-screen windows from WindowServer
+// ({ { id=, pid=, layer=, x=, y=, w=, h=, alpha= }, ... }). Zero AX calls.
+static int l_stacking(lua_State *L) {
+    CFArrayRef list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID);
+    if (!list) {
+        lua_pushnil(L);
+        return 1;
+    }
+    CFIndex n = CFArrayGetCount(list);
+    lua_createtable(L, (int)n, 0);
+    int out = 0;
+    for (CFIndex i = 0; i < n; i++) {
+        CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(list, i);
+        if (!info || CFGetTypeID(info) != CFDictionaryGetTypeID()) continue;
+        uint32_t wid = 0;
+        int32_t pid = 0, layer = 0;
+        double alpha = 1.0;
+        CFNumberRef nWid = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowNumber);
+        CFNumberRef nPid = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowOwnerPID);
+        CFNumberRef nLayer = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowLayer);
+        CFNumberRef nAlpha = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowAlpha);
+        CFDictionaryRef bDict = (CFDictionaryRef)CFDictionaryGetValue(info, kCGWindowBounds);
+        if (!nWid || !CFNumberGetValue(nWid, kCFNumberSInt32Type, &wid) || !wid) continue;
+        if (nPid) CFNumberGetValue(nPid, kCFNumberSInt32Type, &pid);
+        if (nLayer) CFNumberGetValue(nLayer, kCFNumberSInt32Type, &layer);
+        if (nAlpha) CFNumberGetValue(nAlpha, kCFNumberDoubleType, &alpha);
+        CGRect b = CGRectZero;
+        if (!bDict || !CGRectMakeWithDictionaryRepresentation(bDict, &b)) continue;
+        if (!rectFinite(b) || b.size.width <= 0 || b.size.height <= 0) continue;
+        lua_createtable(L, 0, 8);
+        lua_pushinteger(L, (lua_Integer)wid);
+        lua_setfield(L, -2, "id");
+        lua_pushinteger(L, (lua_Integer)pid);
+        lua_setfield(L, -2, "pid");
+        lua_pushinteger(L, (lua_Integer)layer);
+        lua_setfield(L, -2, "layer");
+        lua_pushnumber(L, b.origin.x);
+        lua_setfield(L, -2, "x");
+        lua_pushnumber(L, b.origin.y);
+        lua_setfield(L, -2, "y");
+        lua_pushnumber(L, b.size.width);
+        lua_setfield(L, -2, "w");
+        lua_pushnumber(L, b.size.height);
+        lua_setfield(L, -2, "h");
+        lua_pushnumber(L, alpha);
+        lua_setfield(L, -2, "alpha");
+        lua_rawseti(L, -2, ++out);
+    }
+    CFRelease(list);
+    return 1;
+}
+
 // set(pid, wid, x, y, w, h, duration[, fx, fy, fw, fh]): with the last
 // four, the window is put at that frame first and eases from there.
 static int l_set(lua_State *L) {
@@ -839,6 +956,7 @@ static int l_gc(lua_State *L) {
 }
 
 int luaopen_hyprspoon_native_frames(lua_State *L) {
+    luaKeepLoaded((const void *)luaopen_hyprspoon_native_frames);
     atomic_store(&stopping, false);
     appCount = 0;
     requestCount = 0;
@@ -852,10 +970,16 @@ int luaopen_hyprspoon_native_frames(lua_State *L) {
     slOpen();
     slMainConnection = dlsym(RTLD_DEFAULT, "SLSMainConnectionID");
     slGetWindowBounds = dlsym(RTLD_DEFAULT, "SLSGetWindowBounds");
+    slWindowQueryWindows = dlsym(RTLD_DEFAULT, "SLSWindowQueryWindows");
+    slWindowQueryResultCopyWindows = dlsym(RTLD_DEFAULT, "SLSWindowQueryResultCopyWindows");
+    slWindowIteratorAdvance = dlsym(RTLD_DEFAULT, "SLSWindowIteratorAdvance");
+    slWindowIteratorGetConstraints = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetConstraints");
 
     static const luaL_Reg funcs[] = {
         { "liveIDs", l_liveIDs },
         { "bounds", l_bounds },
+        { "constraints", l_constraints },
+        { "stacking", l_stacking },
         { "raise", l_raise },
         { "set", l_set },
         { "stats", l_stats },

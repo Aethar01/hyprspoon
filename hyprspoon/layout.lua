@@ -4,6 +4,7 @@ local M = {}
 package.loaded["hyprspoon.layout"] = M
 
 local S = require("hyprspoon.state")
+local Errors = require("hyprspoon.errors")
 local Util = require("hyprspoon.util")
 local Tree = require("hyprspoon.tree")
 local Tabs = require("hyprspoon.tabs")
@@ -19,6 +20,7 @@ local Groupbar = require("hyprspoon.groupbar")
 local Scroll = require("hyprspoon.scroll")
 local Master = require("hyprspoon.master")
 local Anim = require("hyprspoon.anim")
+local Fit = require("hyprspoon.fit")
 
 -- ---------------------------------------------------------------------------
 -- BSP tiling: layout
@@ -112,6 +114,10 @@ local function invalidate(key)
     if key then signatures[key] = nil else signatures = {} end
 end
 
+-- Running while a window moves into or out of a full-screen Space: no
+-- passes until macOS reports the Space change (see holdForSpaceMove).
+local spaceMoveTimer = nil
+
 local function isHeld()
     return spaceMoveTimer ~= nil
 end
@@ -130,10 +136,6 @@ local function rememberSlot(key, tree, id)
     S.slots[id] = slot and { key = key, seq = slotSeq, slot = slot } or nil
 end
 
--- Running while a window moves into or out of a full-screen Space: no
--- passes until macOS reports the Space change (see holdForSpaceMove).
-local spaceMoveTimer = nil
-
 -- Where the next new window goes, chosen ahead (like bspwm's preselection):
 -- { id = tiled window, side = "left"/"right"/"top"/"bottom", key = its
 -- tree }, shown by a highlight over that half of the tile until used.
@@ -144,7 +146,7 @@ local preselCanvas = nil
 -- window has left the tree or the workspace isn't showing.
 local function showPresel()
     local p = S.presel
-    local leaf, key
+    local _, leaf, key
     if p then _, leaf, key = Tree.findByID(p.id) end
     if p and (key ~= p.key or not leaf.rect or Spaces.isHidden(p.id)) then
         S.presel, p = nil, nil
@@ -487,10 +489,12 @@ local function reconcileTree(key, windows)
         if inserted then nowPresent(r.id) end
     end
 
+    local newcomers = {}
     for _, win in ipairs(windows) do
         local id = win:id()
 
         if not present[id] then
+            newcomers[id] = true
             -- A window arriving from another display or workspace leaves
             -- that tree (only its own workspace's pass lists it).
             for otherKey, other in pairs(S.trees) do
@@ -574,7 +578,7 @@ local function reconcileTree(key, windows)
 
     S.trees[key] = tree
     S.keyIndex = {}
-    return tree, byID
+    return tree, byID, newcomers
 end
 
 local function inset(rect, amount)
@@ -591,12 +595,326 @@ local function framesMatch(a, b)
         and math.abs(a.w - b.w) <= 1 and math.abs(a.h - b.h) <= 1
 end
 
--- Accessibility setters can return before an app applies the frame, or be
--- ignored during startup. Cache only observed success and retry a bounded
--- number of times; minimum-size constraints must not create a retry loop.
--- `animating` is how long the window is still easing towards `rect` (with
--- hyprspoon.native.frames it reports the frames on the way, not the end).
-local function verifyLayout(win, rect, rectKey, animating)
+local function bundleOf(win)
+    local app = win and win.application and win:application()
+    local bid = app and app.bundleID and app:bundleID()
+    return (bid and bid ~= "") and bid or nil
+end
+
+-- Per-workspace verification generation & active timer (replaces per-window
+-- blind retries with transactional readback, min-size learning, adjusted
+-- retries, and rollback/auto-float recovery).
+local passGen = {}     -- key -> monotonic generation
+local passTimers = {}  -- key -> active hs.timer
+local activeTx = nil   -- current user mutation transaction during tileNow
+
+local function cancelPassVerify(key)
+    if not key then return end
+    passGen[key] = (passGen[key] or 0) + 1
+    if passTimers[key] then
+        passTimers[key]:stop()
+        passTimers[key] = nil
+    end
+end
+
+local function cancelAllPassVerify()
+    for k, t in pairs(passTimers) do
+        if t then t:stop() end
+        passGen[k] = (passGen[k] or 0) + 1
+    end
+    passTimers = {}
+end
+
+local function plainRect(r)
+    return r and { x = r.x, y = r.y, w = r.w, h = r.h } or nil
+end
+
+local function readActualFrames(ids, byID)
+    local out = {}
+    if #ids == 0 then return out end
+    local frames = Util.native and Util.native("frames")
+    local wsBounds = frames and frames.bounds and frames.bounds(ids) or nil
+    for _, id in ipairs(ids) do
+        local f = (wsBounds and wsBounds[id]) or nil
+        if not f then
+            local win = (byID and byID[id]) or Util.winByID[id]
+            if win and win.id and win:id() == id and win.frame then
+                f = win:frame()
+            end
+        end
+        if f and (f.w or 0) > 0 and (f.h or 0) > 0 then
+            out[id] = { x = f.x, y = f.y, w = f.w, h = f.h }
+        end
+    end
+    return out
+end
+
+-- Floats windows that `LayoutFit` dropped on an automatic pass (no manual
+-- override persisted, so a wider display can tile them again). Off-screen or
+-- parked windows are centred on `screen` at their own size; on-screen ones
+-- float in place.
+local function floatDropped(dropIDs, byID, screen)
+    if not dropIDs or #dropIDs == 0 then return end
+    local sf = screen and screen:frame()
+    for _, did in ipairs(dropIDs) do
+        S.autoFloat[did] = true
+        S.applied[did] = nil
+        Discover.cancelLayoutCheck(did)
+        local win = (byID and byID[did]) or Util.winByID[did]
+        if win and win.id and win:id() == did and sf then
+            local f = win:frame()
+            if f and f.w > 0 and f.h > 0 then
+                local ox = math.min(f.x + f.w, sf.x + sf.w) - math.max(f.x, sf.x)
+                local oy = math.min(f.y + f.h, sf.y + sf.h) - math.max(f.y, sf.y)
+                local visibleArea = (ox > 0 and oy > 0) and (ox * oy) or 0
+                if visibleArea < (f.w * f.h) * 0.5 then
+                    local w = math.min(f.w, sf.w)
+                    local h = math.min(f.h, sf.h)
+                    local cx = sf.x + (sf.w - w) / 2
+                    local cy = sf.y + (sf.h - h) / 2
+                    Util.setFrame(win, { x = cx, y = cy, w = w, h = h }, 0)
+                end
+            end
+            byID[did] = nil
+        end
+    end
+    if Border.sync then Border.sync() end
+    if Float.raiseFloating then Float.raiseFloating() end
+end
+
+local tileNow -- forward declaration
+
+-- Restores trees and pre-mutation frames after a refused user action and
+-- signals the refusal visually via Border.flashError.
+local function rollbackTransaction(tx, conflictID, reason)
+    if not tx then return end
+    for k, snap in pairs(tx.snapshots or {}) do
+        cancelPassVerify(k)
+        S.trees[k] = Tree.clone(snap)
+        signatures[k] = nil
+    end
+    S.keyIndex = {}
+    if tx.onRollback then
+        pcall(tx.onRollback)
+    end
+    S.settleUntil = hs.timer.secondsSinceEpoch() + BSP_SETTLE
+    for id, f in pairs(tx.beforeFrames or {}) do
+        S.applied[id] = nil
+        local win = Util.winByID[id] or (Util.windowFor and Util.windowFor(id))
+        if win and win.id and win:id() == id then
+            Util.setFrame(win, f, 0)
+        end
+    end
+    Tree.saveTrees()
+    Focus.invalidateWindowCache()
+    Groupbar.update()
+    if Border.flashError then
+        Border.flashError(conflictID or tx.focusID, reason)
+    end
+    Util.dlog("rolled back user mutation: conflict=%s reason=%s", tostring(conflictID), tostring(reason))
+end
+
+-- Runs a bounded verification readback for a laid-out workspace pass, learning
+-- observed min-sizes/fixed-sizes, retrying once with adjusted ratios when
+-- needed, rolling back user mutations on refusal, or auto-floating unplaceable
+-- windows on automatic passes.
+local function scheduleVerifyPass(key, screen, usableFrame, targets, byID, tx, animating, adjusted)
+    if not key or not targets or #targets == 0 then return end
+    cancelPassVerify(key)
+    local gen = passGen[key]
+    local started = hs.timer.secondsSinceEpoch()
+    local delays = { 0.15 + (animating or 0), 0.35, 0.7 }
+    local targetIDs = {}
+    for i, t in ipairs(targets) do targetIDs[i] = t.id end
+
+    -- Track pending check entries in Discover.layoutChecks so external callers
+    -- (like applyTree's unchanged-target shortcut or cancelLayoutCheck) stay in sync.
+    local pending = {
+        key = key,
+        gen = gen,
+        started = started,
+        timer = { stop = function() cancelPassVerify(key) end },
+    }
+    for _, t in ipairs(targets) do
+        Discover.layoutChecks[t.id] = { key = t.rectKey, started = started, timer = pending.timer }
+    end
+
+    local function clearChecks()
+        for _, t in ipairs(targets) do
+            local cur = Discover.layoutChecks[t.id]
+            if cur and cur.started == started then Discover.layoutChecks[t.id] = nil end
+        end
+    end
+
+    local function check(step)
+        passTimers[key] = hs.timer.doAfter(delays[step], function()
+            if passGen[key] ~= gen then return end
+            passTimers[key] = nil
+            if not S.tilingEnabled or not S.running.windowFilter
+               or S.dragState or (hs.mouse and hs.mouse.getButtons and hs.mouse.getButtons().left)
+               or (S.lastMouseTime or 0) > started then
+                clearChecks()
+                return
+            end
+
+            -- Filter to still-live, non-floating, on-screen tiled targets whose
+            -- tree leaf still expects the target rect.
+            local liveTargets, liveIDs = {}, {}
+            for _, t in ipairs(targets) do
+                local win = byID[t.id] or Util.winByID[t.id]
+                local _, leaf, lkey = Tree.findByID(t.id)
+                if win and win.id and win:id() == t.id and not S.autoFloat[t.id]
+                   and not Spaces.isHidden(t.id) and not S.fullscreen[t.id]
+                   and lkey == key and leaf and leaf.rect
+                   and framesMatch(leaf.windowRect or leaf.fullRect or leaf.pseudoRect or leaf.rect, t.rect) then
+                    liveTargets[#liveTargets + 1] = t
+                    liveIDs[#liveIDs + 1] = t.id
+                end
+            end
+            if #liveTargets == 0 then
+                clearChecks()
+                return
+            end
+
+            local actual = readActualFrames(liveIDs, byID)
+            local gap = (S.cfg and S.cfg.tiling and S.cfg.tiling.innerGap) or 5
+            local v = Fit.validateFrames(liveTargets, actual, usableFrame, gap)
+
+            if v.accepted then
+                for _, t in ipairs(liveTargets) do
+                    S.applied[t.id] = t.rectKey
+                    local win = byID[t.id] or Util.winByID[t.id]
+                    if actual[t.id] then
+                        Fit.recordAccepted(t.id, bundleOf(win), actual[t.id])
+                    end
+                end
+                clearChecks()
+                return
+            end
+
+            -- On step 1, give slow apps a nudge + second settle sample before
+            -- declaring a hard refusal (apps often report intermediate frames).
+            if step < #delays then
+                local nudged = false
+                for _, t in ipairs(liveTargets) do
+                    local ref = v.refusals[t.id]
+                    if ref then
+                        local win = byID[t.id] or Util.winByID[t.id]
+                        if win and win.isVisible and win:isVisible()
+                           and not (win.isFullScreen and win:isFullScreen())
+                           and not Util.isPictureInPicture(win) then
+                            Util.setFrame(win, t.rect, 0)
+                            nudged = true
+                        end
+                    end
+                end
+                if nudged then
+                    S.settleUntil = hs.timer.secondsSinceEpoch() + BSP_SETTLE
+                    Focus.invalidateWindowCache()
+                end
+                check(step + 1)
+                return
+            end
+
+            -- Final settle step failed: learn real floors from WindowServer readback.
+            clearChecks()
+            local learned = false
+            local fixedDrops = {}
+            for id, ref in pairs(v.refusals) do
+                local win = byID[id] or Util.winByID[id]
+                local bid = bundleOf(win)
+                if Fit.recordRefusal(id, bid, ref.actual, ref.target, ref.before) then
+                    learned = true
+                end
+                if win and Fit.isFixedSize(win, ref.actual) then
+                    fixedDrops[#fixedDrops + 1] = id
+                end
+            end
+
+            local isUser = tx and tx.policy == "user"
+            local tree = S.trees[key]
+
+            -- If we learned a new floor and haven't tried an adjusted pass yet,
+            -- re-judge with the new floor (resizes stop smoothly at the real min).
+            if not adjusted and learned and tree and screen then
+                local skipIDs, groupInsets = {}, {}
+                local maxID = S.maximized[key]
+                if maxID then skipIDs[maxID] = true end
+                for _, l in ipairs(Tree.leaves(tree)) do
+                    if l.pseudo then skipIDs[l.windowID] = true end
+                    if l.groupInset and l.groupInset > 0 then groupInsets[l.windowID] = l.groupInset end
+                end
+                local focusedID = Util.focusHistory and Util.focusHistory[1] or nil
+                local verdict = Fit.judge({
+                    tree = tree,
+                    rect = usableFrame,
+                    policy = isUser and "user" or "automatic",
+                    protectedIDs = focusedID and { [focusedID] = true } or {},
+                    skipIDs = skipIDs,
+                    groupInsets = groupInsets,
+                })
+                if verdict.status == "fits" or verdict.status == "reshaped" then
+                    S.trees[key] = verdict.tree
+                    S.keyIndex = {}
+                    signatures[key] = nil
+                    for _, t in ipairs(liveTargets) do S.applied[t.id] = nil end
+                    tileNow(false, screen:getUUID(), tx and {
+                        policy = tx.policy,
+                        keys = tx.keys,
+                        snapshots = tx.snapshots,
+                        beforeFrames = tx.beforeFrames,
+                        focusID = tx.focusID,
+                        onRollback = tx.onRollback,
+                        adjusted = true,
+                    } or { policy = "automatic", adjusted = true })
+                    return
+                elseif not isUser and verdict.status == "cannotFit" and verdict.drop and #verdict.drop > 0 then
+                    floatDropped(verdict.drop, byID, screen)
+                    S.trees[key] = verdict.rest
+                    S.keyIndex = {}
+                    signatures[key] = nil
+                    tileNow(false, screen:getUUID(), { policy = "automatic", adjusted = true })
+                    return
+                end
+            end
+
+            if isUser then
+                rollbackTransaction(tx, v.conflict, v.reason)
+                return
+            end
+
+            -- Automatic pass that still has fixed-size or overlapping windows:
+            -- auto-float the conflicting window(s) rather than leaving overlaps.
+            if #fixedDrops > 0 and tree and #Tree.leaves(tree) > 1 then
+                floatDropped(fixedDrops, byID, screen)
+                for _, did in ipairs(fixedDrops) do
+                    S.trees[key] = Tree.removeID(S.trees[key], did)
+                end
+                S.keyIndex = {}
+                signatures[key] = nil
+                tileNow(false, screen and screen:getUUID(), { policy = "automatic", adjusted = true })
+                return
+            end
+            if #v.overlaps > 0 and tree and #Tree.leaves(tree) > 1 then
+                local dropID = v.conflict or v.overlaps[1][2]
+                if dropID then
+                    floatDropped({ dropID }, byID, screen)
+                    S.trees[key] = Tree.removeID(S.trees[key], dropID)
+                    S.keyIndex = {}
+                    signatures[key] = nil
+                    tileNow(false, screen and screen:getUUID(), { policy = "automatic", adjusted = true })
+                    return
+                end
+            end
+            Util.dlog("frame did not settle for %s (%s)", tostring(v.conflict), tostring(v.reason))
+        end)
+    end
+    check(1)
+end
+
+-- Standalone per-window verification fallback for non-BSP layouts (scrolling,
+-- master, monocle) when calling applyTree directly.
+local function verifySingleWindow(win, rect, rectKey, animating)
     local id = win:id()
     Discover.cancelLayoutCheck(id)
     local pending = { key = rectKey, started = hs.timer.secondsSinceEpoch() }
@@ -607,8 +925,8 @@ local function verifyLayout(win, rect, rectKey, animating)
             if Discover.layoutChecks[id] ~= pending then return end
             local _, leaf, key = Tree.findByID(id)
             if not S.tilingEnabled or not S.running.windowFilter or win:id() ~= id
-               or S.autoFloat[id] or S.dragState or hs.mouse.getButtons().left
-               or S.lastMouseTime > pending.started
+               or S.autoFloat[id] or S.dragState or (hs.mouse and hs.mouse.getButtons and hs.mouse.getButtons().left)
+               or (S.lastMouseTime or 0) > pending.started
                or not leaf or not leaf.rect
                or not framesMatch(leaf.windowRect or leaf.fullRect or leaf.pseudoRect or leaf.rect, rect) then
                 Discover.layoutChecks[id] = nil
@@ -620,9 +938,8 @@ local function verifyLayout(win, rect, rectKey, animating)
             if curFrame and framesMatch(curFrame, rect) then
                 S.applied[id] = rectKey
                 Discover.layoutChecks[id] = nil
+                Fit.recordAccepted(id, bundleOf(win), curFrame)
             elseif step < #delays then
-                -- Only query screen/visibility/fullscreen when a correction
-                -- is needed. Matching frames require no further AX calls.
                 local screen = win:screen()
                 if not screen or key ~= Tree.keyForScreen(screen)
                    or not win:isVisible() or win:isFullScreen() or Util.isPictureInPicture(win) then
@@ -634,6 +951,9 @@ local function verifyLayout(win, rect, rectKey, animating)
                 Focus.invalidateWindowCache()
                 check(step + 1)
             else
+                if curFrame then
+                    Fit.recordRefusal(id, bundleOf(win), curFrame, rect, nil)
+                end
                 Discover.layoutChecks[id] = nil
                 Util.dlog("frame did not settle for %s after retries", tostring(id))
             end
@@ -654,7 +974,7 @@ end
 -- tile. `opts` (hyprspoon/scroll.lua) can set `duration` in place of the
 -- animation option, and `dx`: start that far along from the tile and ease in.
 -- `bounds` is an optional WindowServer {[id] = rect} map to avoid per-window AX frame reads.
-local function applyTree(node, rect, byID, full, opts, bounds)
+local function applyTree(node, rect, byID, full, opts, bounds, collected)
     if not node then return end
 
     -- Remembered so resizing knows each split's and tile's size.
@@ -681,10 +1001,24 @@ local function applyTree(node, rect, byID, full, opts, bounds)
         if win then
             local id = node.windowID
             local rectKey = string.format("%.0f,%.0f,%.0f,%.0f", rect.x, rect.y, rect.w, rect.h)
-            if S.applied[id] == rectKey then return end
+            local before = (bounds and bounds[id]) or nil
+            if S.applied[id] == rectKey then
+                if collected then
+                    collected[#collected + 1] = {
+                        id = id,
+                        rect = plainRect(rect),
+                        rectKey = rectKey,
+                        before = plainRect(before),
+                        pseudo = node.pseudo ~= nil or (full and full.id == id) == true,
+                        moved = false,
+                        duration = 0,
+                    }
+                end
+                return
+            end
             local pending = Discover.layoutChecks[id]
             if pending and pending.key == rectKey and not S.instantLayout
-               and S.lastMouseTime <= pending.started then
+               and S.lastMouseTime <= pending.started and not collected then
                 return
             end
             Discover.cancelLayoutCheck(id)
@@ -695,7 +1029,8 @@ local function applyTree(node, rect, byID, full, opts, bounds)
             -- queue, so the main thread never waits on a busy app for it.
             local moved, resized = true, false
             if not (opts and native) then
-                local f = (bounds and bounds[id]) or win:frame()
+                local f = before or win:frame()
+                before = before or f
                 if f then
                     moved = math.abs(f.x - rect.x) > 1 or math.abs(f.y - rect.y) > 1
                     resized = math.abs(f.w - rect.w) > 1 or math.abs(f.h - rect.h) > 1
@@ -725,9 +1060,20 @@ local function applyTree(node, rect, byID, full, opts, bounds)
             elseif resized then
                 win:setSize(rect)
             end
-            if moved or resized then
+            if collected then
+                if moved or resized then S.applied[id] = nil else S.applied[id] = rectKey end
+                collected[#collected + 1] = {
+                    id = id,
+                    rect = plainRect(rect),
+                    rectKey = rectKey,
+                    before = plainRect(before),
+                    pseudo = node.pseudo ~= nil or (full and full.id == id) == true,
+                    moved = moved or resized,
+                    duration = native and duration or 0,
+                }
+            elseif moved or resized then
                 S.applied[id] = nil
-                verifyLayout(win, hs.geometry.copy(rect), rectKey, native and duration or 0)
+                verifySingleWindow(win, hs.geometry.copy(rect), rectKey, native and duration or 0)
             else
                 S.applied[id] = rectKey
             end
@@ -753,8 +1099,8 @@ local function applyTree(node, rect, byID, full, opts, bounds)
             rect.h
         )
 
-        applyTree(node.a, aRect, byID, full, opts, bounds)
-        applyTree(node.b, bRect, byID, full, opts, bounds)
+        applyTree(node.a, aRect, byID, full, opts, bounds, collected)
+        applyTree(node.b, bRect, byID, full, opts, bounds, collected)
     else
         local g = math.min(gap, math.max(0, rect.h - 2))
         local usable = math.max(1, rect.h - g)
@@ -768,8 +1114,8 @@ local function applyTree(node, rect, byID, full, opts, bounds)
             math.max(1, usable - first)
         )
 
-        applyTree(node.a, aRect, byID, full, opts, bounds)
-        applyTree(node.b, bRect, byID, full, opts, bounds)
+        applyTree(node.a, aRect, byID, full, opts, bounds, collected)
+        applyTree(node.b, bRect, byID, full, opts, bounds, collected)
     end
 end
 
@@ -888,7 +1234,8 @@ local function captureRetile(key, screen, byID, animates, makePlan, apply)
         S.applyingLayout = true
         local ok, err = xpcall(apply, debug.traceback, up)
         S.applyingLayout = was
-        if not ok then print("hyprspoon: retile failed: " .. tostring(err)) end
+        if not ok then Errors.note("a retile", err) end
+        Focus.invalidateWindowCache()
     end)
     if started then retileAt[key] = now end
     return started
@@ -911,7 +1258,9 @@ end
 
 -- `onlyScreenUUID` limits the pass to one screen (resizes, swaps and split
 -- flips only ever affect the layout of the window's own screen).
-local function tileNow(onlyIfChanged, onlyScreenUUID)
+-- `tx` is an optional transaction table for verified user mutations (rollback
+-- on refusal) or adjusted retries.
+tileNow = function(onlyIfChanged, onlyScreenUUID, tx)
     if not S.tilingEnabled or not S.running.windowFilter or spaceMoveTimer then
         return
     end
@@ -923,14 +1272,18 @@ local function tileNow(onlyIfChanged, onlyScreenUUID)
             if retileAfterPass.onlyScreenUUID ~= onlyScreenUUID then
                 retileAfterPass.onlyScreenUUID = nil
             end
+            if tx then retileAfterPass.tx = tx end
         else
-            retileAfterPass = { onlyIfChanged = onlyIfChanged == true, onlyScreenUUID = onlyScreenUUID }
+            retileAfterPass = { onlyIfChanged = onlyIfChanged == true, onlyScreenUUID = onlyScreenUUID, tx = tx }
         end
         return
     end
 
     S.applyingLayout = true
+    local prevTx = activeTx
+    activeTx = tx
     local changed = false
+    local rolledBack = false
 
     -- An error mid-pass must not leave applyingLayout set, or every later
     -- retile would be skipped. Run guarded, report, and force the next pass.
@@ -948,6 +1301,7 @@ local function tileNow(onlyIfChanged, onlyScreenUUID)
             -- emptied workspace: if the same window returns later (from
             -- minimize, hide, or unpark), tileNow(true) must lay it out again.
             signatures[key] = nil
+            cancelPassVerify(key)
             for id in pairs(Tree.collectIDs(S.trees[key])) do
                 Discover.cancelLayoutCheck(id)
             end
@@ -991,7 +1345,7 @@ local function tileNow(onlyIfChanged, onlyScreenUUID)
         if not (onlyIfChanged and signatures[key] == signature) then
             changed = true
             signatures[key] = signature
-            local tree, byID = reconcileTree(key, windows)
+            local tree, byID, newcomers = reconcileTree(key, windows)
             -- The maximized window left the tree (moved, floated). One not
             -- seen at all may only not be found yet (an app after a
             -- reload); a closed one is forgotten as it closes.
@@ -1008,10 +1362,66 @@ local function tileNow(onlyIfChanged, onlyScreenUUID)
                 signatures[key] = base .. Scroll.signature(key)
             elseif masterMode then
                 Master.arrange(key, tree, usableFrame, screen, byID, full)
-            elseif not captureTree(key, screen, tree, usableFrame, byID, full) then
-                local nativeFrames = Util.native("frames")
-                local bounds = nativeFrames and nativeFrames.bounds and nativeFrames.bounds(ids) or nil
-                applyTree(tree, usableFrame, byID, full, nil, bounds)
+            else
+                -- Prime min-size / declared constraints and judge BSP fit before writing.
+                Fit.prime(windows)
+                local keyTx = (tx and tx.keys and tx.keys[key]) and tx or nil
+                local policy = (keyTx and keyTx.policy) or (tx and tx.policy) or "automatic"
+                if tree then
+                    local skipIDs, groupInsets = {}, {}
+                    if maxID then skipIDs[maxID] = true end
+                    for _, l in ipairs(Tree.leaves(tree)) do
+                        if l.pseudo then skipIDs[l.windowID] = true end
+                        Groupbar.prepare(l, usableFrame)
+                        if l.kind == "group" and (l.groupInset or 0) > 0 then
+                            groupInsets[l.windowID] = l.groupInset
+                        end
+                    end
+                    local focusedID = Util.focusHistory and Util.focusHistory[1] or nil
+                    local verdict = Fit.judge({
+                        tree = tree,
+                        rect = usableFrame,
+                        policy = policy,
+                        protectedIDs = focusedID and { [focusedID] = true } or {},
+                        newcomerIDs = newcomers or {},
+                        skipIDs = skipIDs,
+                        groupInsets = groupInsets,
+                    })
+                    if verdict.status == "refused" and keyTx then
+                        rollbackTransaction(keyTx, verdict.conflict, verdict.reason)
+                        rolledBack = true
+                        return
+                    elseif verdict.status == "cannotFit" then
+                        if verdict.drop and #verdict.drop > 0 then
+                            floatDropped(verdict.drop, byID, screen)
+                        end
+                        tree = verdict.rest
+                        S.trees[key] = tree
+                        S.keyIndex = {}
+                    elseif verdict.tree and verdict.tree ~= tree then
+                        tree = verdict.tree
+                        S.trees[key] = tree
+                        S.keyIndex = {}
+                    end
+                end
+
+                if not captureTree(key, screen, tree, usableFrame, byID, full) then
+                    local nativeFrames = Util.native("frames")
+                    local bounds = nativeFrames and nativeFrames.bounds and nativeFrames.bounds(ids) or nil
+                    local collected = {}
+                    applyTree(tree, usableFrame, byID, full, nil, bounds, collected)
+                    local anyMoved, maxAnim = false, 0
+                    for _, t in ipairs(collected) do
+                        if t.moved then anyMoved = true end
+                        if (t.duration or 0) > maxAnim then maxAnim = t.duration end
+                    end
+                    if anyMoved or (keyTx and #collected > 0) then
+                        scheduleVerifyPass(key, screen, plainRect(usableFrame), collected, byID,
+                            keyTx or tx, maxAnim, tx and tx.adjusted == true)
+                    else
+                        cancelPassVerify(key)
+                    end
+                end
             end
         end
         ::nextScreen::
@@ -1020,11 +1430,13 @@ local function tileNow(onlyIfChanged, onlyScreenUUID)
 
     local ok, err = xpcall(pass, debug.traceback)
     if not ok then
-        print("hyprspoon: tiling pass failed: " .. tostring(err))
+        Errors.note("a tiling pass", err)
         signatures = {}
     end
 
+    activeTx = prevTx
     S.applyingLayout = false
+    if rolledBack then return false end
     if S.presel or preselCanvas then showPresel() end
     if changed or not ok then
         Tree.saveTrees()
@@ -1060,8 +1472,55 @@ local function tileNow(onlyIfChanged, onlyScreenUUID)
     local again = retileAfterPass
     retileAfterPass = nil
     if again then
-        tileNow(again.onlyIfChanged, again.onlyScreenUUID)
+        tileNow(again.onlyIfChanged, again.onlyScreenUUID, again.tx)
     end
+    return true
+end
+
+-- Executes a user-initiated BSP mutation inside a rollback transaction:
+-- snapshots the affected tree(s) and current window frames, runs `mutateFn()`,
+-- and runs a user-policy verified layout pass that rolls back + shakes on
+-- min-size or overlap refusal.
+local function runUserMutation(keys, mutateFn, opts)
+    opts = opts or {}
+    local keySet, snapshots, allIDs, seen = {}, {}, {}, {}
+    local onlyUUID = opts.onlyScreenUUID
+    local keyCount = 0
+    for _, k in ipairs(keys or {}) do
+        if k and not keySet[k] then
+            keySet[k] = true
+            keyCount = keyCount + 1
+            if S.trees[k] then
+                snapshots[k] = Tree.clone(S.trees[k])
+                for id in pairs(Tree.shownIDs(S.trees[k])) do
+                    if not seen[id] then
+                        seen[id] = true
+                        allIDs[#allIDs + 1] = id
+                    end
+                end
+            end
+        end
+    end
+    for _, extraID in ipairs(opts.extraIDs or {}) do
+        if extraID and not seen[extraID] then
+            seen[extraID] = true
+            allIDs[#allIDs + 1] = extraID
+        end
+    end
+    local beforeFrames = readActualFrames(allIDs, Util.winByID)
+    if mutateFn() == false then return false end
+    local tx = {
+        policy = "user",
+        keys = keySet,
+        snapshots = snapshots,
+        beforeFrames = beforeFrames,
+        focusID = opts.focusID,
+        onRollback = opts.onRollback,
+    }
+    if onlyUUID == nil and keyCount == 1 then
+        for k in pairs(keySet) do onlyUUID = Tree.keyUUID(k) end
+    end
+    return tileNow(false, onlyUUID or nil, tx)
 end
 
 local BSP_RETILE_DELAY = 0.06
@@ -1118,6 +1577,7 @@ local function scheduleRetile(force, immediate, delay)
     if not S.tilingEnabled then return end
 
     if force then
+        cancelAllPassVerify()
         for id in pairs(Discover.layoutChecks) do Discover.cancelLayoutCheck(id) end
         signatures = {}
         S.windowInfo = {}
@@ -1332,11 +1792,14 @@ end
 
 -- Focus went to `id`: another tile of a workspace with a maximized window
 -- puts that window back in its tile, so the focused one can be seen.
+-- Scrolling columns keep full screen per window instead (`leaf.fullScreen`,
+-- see hyprspoon/scroll.lua).
 local function focused(id)
     Scroll.reveal(id)
-    if not S.tilingEnabled or next(S.maximized) == nil or not id or S.autoFloat[id] then return end
+    if not S.tilingEnabled or not id or next(S.maximized) == nil or S.autoFloat[id] then return end
     local _, _, key = Tree.findByID(id)
-    local maxID = key and S.maximized[key]
+    if not key then return end
+    local maxID = S.maximized[key]
     if not maxID or maxID == id then return end
     S.maximized[key], S.filled[key] = nil, nil
     Border.sync()
@@ -1398,6 +1861,7 @@ end
 
 -- Cancels the pending retile and recheck (reload, shutdown).
 local function stop()
+    cancelAllPassVerify()
     Scroll.stop()
     if Master.stop then Master.stop() end
     S.presel = nil
@@ -1425,6 +1889,7 @@ local function forget(id)
         justCreated[id] = nil
         recentCreated[id] = nil
         snapNew[id] = nil
+        Fit.forget(id)
     end
 end
 
@@ -1433,6 +1898,7 @@ M.forget = forget
 M.invalidate = invalidate
 M.isHeld = isHeld
 M.tileNow = tileNow
+M.runUserMutation = runUserMutation
 M.layOut = layOut
 M.applyTree = applyTree
 M.captureRetile = captureRetile

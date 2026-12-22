@@ -442,6 +442,13 @@ function M.forgetWindow(id)
     if mod and mod.forgetWindow then mod.forgetWindow(id) end
 end
 
+-- Updates the active/inactive ring colors on a live captureRetile overlay so a
+-- focus change arriving mid-retile shows the accent color immediately.
+function M.restyleRings(activeID, activeColor, inactiveColor)
+    if not native or not native.restyle then return end
+    native.restyle(activeID, activeColor, inactiveColor)
+end
+
 -- Displays changed: keep each monitor's own picture and wallpaper cache,
 -- dropping only monitors whose resolution, scale, or usable insets changed,
 -- and refresh wallpapers again once displays settle so a transient black
@@ -499,7 +506,11 @@ function M.start()
         end
     end
     if mod.onChange then
-        mod.onChange(function(on) require("hyprspoon.groupbar").suspend("slide", on) end)
+        mod.onChange(function(on)
+            require("hyprspoon.groupbar").suspend("slide", on)
+            local StandIn = package.loaded["hyprspoon.standin"]
+            if StandIn and StandIn.suspend then StandIn.suspend("slide", on) end
+        end)
         changeHooked = mod
     end
     if not wantSlide then return end
@@ -532,6 +543,8 @@ function M.stop()
     changeHooked = nil
     readyHooked = nil
     require("hyprspoon.groupbar").suspend("slide", false)
+    local StandIn = package.loaded["hyprspoon.standin"]
+    if StandIn and StandIn.suspend then StandIn.suspend("slide", false) end
 end
 
 return M

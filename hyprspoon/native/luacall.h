@@ -4,8 +4,28 @@
 
 #pragma once
 
+#include <dlfcn.h>
+#include <stdbool.h>
+
 #include "lauxlib.h"
 #include "lua.h"
+
+// Keeps the module holding `inside` in memory for as long as Hammerspoon
+// runs. Lua unloads its libraries as its state closes (every reload), but
+// macOS still holds pointers into them for a while: a canceled dispatch
+// source lets go of its handler block later, HIServices releases an
+// observer's strings on a queue of its own, AppKit autoreleases our panels.
+// Any of them would then touch unmapped memory and crash. Called from each
+// luaopen_*, which therefore finds its statics as l_gc left them and has to
+// reset what matters. macOS then gives back the module it has for a path,
+// even once another build is there: hyprspoon/util.lua loads each build
+// under a name of its own.
+static inline void luaKeepLoaded(const void *inside) {
+    static bool kept = false;
+    Dl_info info;
+    if (kept || !dladdr(inside, &info) || !info.dli_fname) return;
+    kept = dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD) != NULL;
+}
 
 // Reads the list of window ids at `index` into `out` (room for `max`);
 // returns how many.

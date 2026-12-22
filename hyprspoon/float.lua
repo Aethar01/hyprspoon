@@ -60,6 +60,8 @@ end
 
 local function forgetFloat(id)
     S.autoFloat[id] = nil
+    local StandIn = package.loaded["hyprspoon.standin"]
+    if StandIn and StandIn.forget then StandIn.forget(id) end
     if savedFloats[tostring(id)] ~= nil or placedFloats[tostring(id)] ~= nil then
         savedFloats[tostring(id)] = nil
         placedFloats[tostring(id)] = nil
@@ -149,80 +151,44 @@ local function shouldFloat(win)
     if float ~= nil then
         S.autoFloat[id] = float == true
     else
-        local ok, canFullScreen = pcall(function()
-            local ax = hs.axuielement.windowElement(win)
-            return ax and ax:isAttributeSettable("AXFullScreen")
-        end)
-        -- Unreadable (a busy app, or no such attribute): tile, ask next pass.
-        if not ok or canFullScreen == nil then return false end
-        S.autoFloat[id] = not canFullScreen
+        local Fit = package.loaded["hyprspoon.fit"]
+        if Fit then
+            if Fit.queryDeclared then Fit.queryDeclared(id) end
+            if Fit.isFixedSize and Fit.isFixedSize(win) then
+                S.autoFloat[id] = true
+            end
+        end
+        if S.autoFloat[id] == nil then
+            local ok, canFullScreen = pcall(function()
+                local ax = hs.axuielement.windowElement(win)
+                return ax and ax:isAttributeSettable("AXFullScreen")
+            end)
+            -- Unreadable (a busy app, or no such attribute): tile, ask next pass.
+            if not ok or canFullScreen == nil then return false end
+            S.autoFloat[id] = not canFullScreen
+        end
     end
     if S.autoFloat[id] then placeFloat(win, rule, true) end
     return S.autoFloat[id]
 end
 
--- Floating windows stay above the tiles. Hammerspoon can't set a window
--- level, so we re-raise them after layout/focus changes instead.
--- Raising a window of the active app also makes it key, so floats of the
--- focused window's own app are left where the app ordered them; otherwise
--- they would take focus straight back from their parent.
-local OWN_PID = hs and hs.processInfo and hs.processInfo.processID
-
-local function raiseWindow(win, id, pid)
-    if Util.raiseWindow then
-        Util.raiseWindow(win, id, pid)
-        return
-    end
-    local frames = Util.native and Util.native("frames")
-    if frames and frames.raise and id and pid and pid ~= OWN_PID and frames.raise(pid, id) then
-        return
-    end
-    win:raise()
-end
-
-local function raiseFloatingNow()
-    if not S.running.windowFilter or not hasVisibleFloating() then return end
-    local focusedID = S.ffmFocusedID
-    local focusedPid = focusedID and Util.pidByID and Util.pidByID[focusedID]
-    if not focusedPid and focusedID then
-        local focused = Util.winByID[focusedID]
-        focusedPid = focused and focused:id() == focusedID and focused:pid()
-    end
-    local focusedFloat, focusedFloatId, focusedFloatPid = nil, nil, nil
-    for _, win in ipairs(Util.managedWindows()) do
-        local id = win:id()
-        if S.autoFloat[id] and not Spaces.isHidden(id) then
-            local pid = (Util.pidByID and Util.pidByID[id]) or win:pid()
-            -- The focused float goes last so it stays on top of the others.
-            if id == focusedID then
-                focusedFloat, focusedFloatId, focusedFloatPid = win, id, pid
-            elseif pid ~= focusedPid then
-                raiseWindow(win, id, pid)
-            end
+-- Floating windows stay visually above tiles via floating stand-in panels
+-- (hyprspoon/standin.lua), replacing per-focus AX window raising.
+local function raiseFloating()
+    local StandIn = package.loaded["hyprspoon.standin"]
+    if StandIn and StandIn.refresh then
+        if hasVisibleFloating() then
+            StandIn.refresh()
+        elseif StandIn.hideAll then
+            StandIn.hideAll()
         end
     end
-    if focusedFloat then raiseWindow(focusedFloat, focusedFloatId, focusedFloatPid) end
 end
 
--- Debounced, with a second pass: the first can run before a tile that has
--- just been focused or moved has finished coming to the front. Every focus,
--- move echo and retile lands here, so the two timers are reused.
-local raiseSoon = hs.timer.delayed.new(0.03, raiseFloatingNow)
-local raiseLater = hs.timer.delayed.new(0.25, raiseFloatingNow)
-local function raiseFloating()
-    if not hasVisibleFloating() then
-        raiseSoon:stop()
-        raiseLater:stop()
-        return
-    end
-    raiseSoon:start()
-    raiseLater:start()
-end
-
--- Cancels the pending raises (reload, shutdown).
+-- Tears down floating stand-ins (reload, shutdown).
 local function stop()
-    raiseSoon:stop()
-    raiseLater:stop()
+    local StandIn = package.loaded["hyprspoon.standin"]
+    if StandIn and StandIn.stop then StandIn.stop() end
 end
 
 -- Applies a late-matched rule (e.g. a title rule once the window's title

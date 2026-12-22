@@ -266,8 +266,9 @@ local function windowSnapshot(fresh)
             end
             -- Non-overlapping tiles need no stacking-order query at all.
             if disjointTiles then
-                S.ffmSnapshot = { time = now, entries = entries, unmanaged = unmanaged }
-                Ffm.snapshotBuilt(entries, unmanaged)
+                local edges = Scroll.edgeZones and Scroll.edgeZones() or {}
+                S.ffmSnapshot = { time = now, entries = entries, unmanaged = unmanaged, edges = edges }
+                Ffm.snapshotBuilt(entries, unmanaged, edges)
                 return entries
             end
             entries = {}
@@ -289,8 +290,9 @@ local function windowSnapshot(fresh)
                 end
             end
         end
-        S.ffmSnapshot = { time = now, entries = entries, unmanaged = unmanaged }
-        Ffm.snapshotBuilt(entries, unmanaged)
+        local edges = Scroll.edgeZones and Scroll.edgeZones() or {}
+        S.ffmSnapshot = { time = now, entries = entries, unmanaged = unmanaged, edges = edges }
+        Ffm.snapshotBuilt(entries, unmanaged, edges)
     end
     return S.ffmSnapshot.entries
 end
@@ -330,6 +332,22 @@ local function snapshotEntryAt(point, fresh)
     return top
 end
 
+local function snapshotEdgeAt(point, fresh)
+    windowSnapshot(fresh)
+    local snap = S.ffmSnapshot
+    local edges = snap and snap.edges
+    if not edges or #edges == 0 then return nil end
+    for _, frame in ipairs(snap.unmanaged or {}) do
+        if Util.pointInFrame(point, frame) then return nil end
+    end
+    local entry = snapshotEntryAt(point)
+    if entry and S.autoFloat[entry.id] then return nil end
+    for _, edge in ipairs(edges) do
+        if Util.pointInFrame(point, edge.frame) then return edge end
+    end
+    return nil
+end
+
 local function windowUnderPoint(point, fresh)
     local entry = snapshotEntryAt(point, fresh)
     return entry and entry.win
@@ -360,6 +378,7 @@ M.currentWindow = currentWindow
 M.invalidateWindowCache = invalidateWindowCache
 M.windowSnapshot = windowSnapshot
 M.snapshotEntryAt = snapshotEntryAt
+M.snapshotEdgeAt = snapshotEdgeAt
 M.windowUnderPoint = windowUnderPoint
 
 return M

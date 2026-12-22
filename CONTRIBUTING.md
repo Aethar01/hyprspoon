@@ -36,7 +36,22 @@ Reload Hammerspoon to pick up changes, including rebuilt native modules.
 
 ```sh
 tests/run.sh        # unit tests, plain Lua 5.4+, no Hammerspoon needed
+SIM_SEEDS=500 tests/run.sh                    # more of the simulator's sequences
+SANITIZE=address,undefined tests/run.sh       # the native tests, for memory errors
+SANITIZE=thread tests/run.sh                  # and for races
 ```
+
+`run.sh` first fails on any undeclared global: a local used above its
+declaration reads as nil, and only on the path that gets there.
+
+`tests/e2e_simulator_test.lua` runs hundreds of random operations over the
+real modules and checks after each that no window is lost. When a sequence
+fails, `SIM_SEED=<n> lua tests/e2e_simulator_test.lua` repeats it.
+
+`tests/native_lifecycle_test.m` opens and closes every native module as
+reloads do. Modules stay in memory afterwards (`luaKeepLoaded` in
+`luacall.h`), so a new one has to call that from its `luaopen_*` and reset
+its statics there.
 
 `tests/performance.lua` is a live benchmark that runs inside Hammerspoon
 (see its header). With borders and `experimental.borderMask` enabled,

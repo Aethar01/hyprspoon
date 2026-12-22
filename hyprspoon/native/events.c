@@ -334,6 +334,7 @@ static int l_gc(lua_State *L) {
 }
 
 int luaopen_hyprspoon_native_events(lua_State *L) {
+    luaKeepLoaded((const void *)luaopen_hyprspoon_native_events);
     const char *missing = loadSymbols();
     if (missing) return luaL_error(L, "hyprspoon.native.events: SkyLight has no %s", missing);
     cid = SLSMainConnectionID();
