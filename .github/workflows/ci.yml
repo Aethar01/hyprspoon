@@ -18,6 +18,10 @@ jobs:
       - name: Check syntax
         run: luac -p init.lua hyprspoon/*.lua examples/*.lua tests/*.lua
       - name: Unit tests
-        run: tests/run.sh
+        run: SIM_SEEDS=100 tests/run.sh
+      - name: Native tests, checked for memory errors
+        run: SIM_SEEDS=0 SANITIZE=address,undefined tests/run.sh
+      - name: Native tests, checked for races
+        run: SIM_SEEDS=0 SANITIZE=thread tests/run.sh
       - name: Build native modules
         run: make -C hyprspoon/native

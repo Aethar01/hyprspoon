@@ -4,6 +4,7 @@ local M = {}
 package.loaded["hyprspoon.layout"] = M
 
 local S = require("hyprspoon.state")
+local Errors = require("hyprspoon.errors")
 local Util = require("hyprspoon.util")
 local Tree = require("hyprspoon.tree")
 local Tabs = require("hyprspoon.tabs")
@@ -113,6 +114,10 @@ local function invalidate(key)
     if key then signatures[key] = nil else signatures = {} end
 end
 
+-- Running while a window moves into or out of a full-screen Space: no
+-- passes until macOS reports the Space change (see holdForSpaceMove).
+local spaceMoveTimer = nil
+
 local function isHeld()
     return spaceMoveTimer ~= nil
 end
@@ -131,10 +136,6 @@ local function rememberSlot(key, tree, id)
     S.slots[id] = slot and { key = key, seq = slotSeq, slot = slot } or nil
 end
 
--- Running while a window moves into or out of a full-screen Space: no
--- passes until macOS reports the Space change (see holdForSpaceMove).
-local spaceMoveTimer = nil
-
 -- Where the next new window goes, chosen ahead (like bspwm's preselection):
 -- { id = tiled window, side = "left"/"right"/"top"/"bottom", key = its
 -- tree }, shown by a highlight over that half of the tile until used.
@@ -145,7 +146,7 @@ local preselCanvas = nil
 -- window has left the tree or the workspace isn't showing.
 local function showPresel()
     local p = S.presel
-    local leaf, key
+    local _, leaf, key
     if p then _, leaf, key = Tree.findByID(p.id) end
     if p and (key ~= p.key or not leaf.rect or Spaces.isHidden(p.id)) then
         S.presel, p = nil, nil
@@ -1233,7 +1234,7 @@ local function captureRetile(key, screen, byID, animates, makePlan, apply)
         S.applyingLayout = true
         local ok, err = xpcall(apply, debug.traceback, up)
         S.applyingLayout = was
-        if not ok then print("hyprspoon: retile failed: " .. tostring(err)) end
+        if not ok then Errors.note("a retile", err) end
         Focus.invalidateWindowCache()
     end)
     if started then retileAt[key] = now end
@@ -1429,7 +1430,7 @@ tileNow = function(onlyIfChanged, onlyScreenUUID, tx)
 
     local ok, err = xpcall(pass, debug.traceback)
     if not ok then
-        print("hyprspoon: tiling pass failed: " .. tostring(err))
+        Errors.note("a tiling pass", err)
         signatures = {}
     end
 

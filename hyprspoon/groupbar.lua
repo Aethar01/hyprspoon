@@ -8,6 +8,7 @@ local M = {}
 package.loaded["hyprspoon.groupbar"] = M
 
 local S = require("hyprspoon.state")
+local Errors = require("hyprspoon.errors")
 local Tree = require("hyprspoon.tree")
 local Util = require("hyprspoon.util")
 local Spaces = require("hyprspoon.spaces")
@@ -265,7 +266,7 @@ local function startDrag()
             else
                 p.leaf = nil
             end
-            hs.timer.doAfter(0, function()
+            Errors.after(0, "ending a group-bar drag", function()
                 tap:stop()
                 if dragTap == tap then dragTap = nil end
             end)

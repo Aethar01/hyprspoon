@@ -4,6 +4,7 @@ local M = {}
 package.loaded["hyprspoon.actions"] = M
 
 local S = require("hyprspoon.state")
+local Errors = require("hyprspoon.errors")
 local Util = require("hyprspoon.util")
 local Tree = require("hyprspoon.tree")
 local Float = require("hyprspoon.float")
@@ -50,8 +51,8 @@ function M.closeWindow()
     win:close()
     -- Fast backstop for apps that close windows without firing AXUIElementDestroyed.
     local filter = S.running and S.running.windowFilter
-    if pid and filter and filter.rescan and hs and hs.timer and hs.timer.doAfter then
-        hs.timer.doAfter(0.05, function()
+    if pid and filter and filter.rescan then
+        Errors.after(0.05, "the check after closing a window", function()
             if S.running and S.running.windowFilter == filter and filter.rescan then
                 filter:rescan(pid)
             end

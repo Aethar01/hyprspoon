@@ -13,6 +13,7 @@ local M = {}
 package.loaded["hyprspoon.standin"] = M
 
 local S = require("hyprspoon.state")
+local Errors = require("hyprspoon.errors")
 local Util = require("hyprspoon.util")
 local Tree = require("hyprspoon.tree")
 local Spaces = require("hyprspoon.spaces")
@@ -500,7 +501,7 @@ function M.onTouch(wid, touch, x, y)
         handOff = nil
         hideStandIn(wid)
         if repost and native and native.repostClick and (touch == "click" or touch == "rightClick") then
-            hs.timer.doAfter(0.02, function()
+            Errors.after(0.02, "passing a click on", function()
                 if native and native.repostClick then
                     native.repostClick(touch, x, y)
                 end
@@ -556,7 +557,7 @@ local function onNativePress(tileID, floaterIDs, raisedPanels)
             if not keptPanels[pnum] then native.setPanelAlpha(pnum, 0) end
         end
     end
-    hs.timer.doAfter(PRESS_HOLD + 0.03, function()
+    Errors.after(PRESS_HOLD + 0.03, "refreshing the stand-ins", function()
         if running then M.refresh() end
     end)
 end
@@ -741,8 +742,8 @@ function M.start()
     native = (Util.native and Util.native("standin")) or false
     if native then
         native.start({
-            onTouch = M.onTouch,
-            onPress = onNativePress,
+            onTouch = Errors.guard("a click on a stand-in", M.onTouch),
+            onPress = Errors.guard("a click beside a floating window", onNativePress),
         })
     end
     M.refresh()

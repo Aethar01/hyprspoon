@@ -515,6 +515,12 @@ local function nativeBackground(id)
     return true
 end
 
+-- A native full-screen window is on a Space of its own: it can't be moved,
+-- and belongs to no workspace until it's back.
+local function onOwnSpace(id)
+    return id ~= nil and S.fullscreen ~= nil and S.fullscreen[id] == true
+end
+
 local function forgetScroll(id)
     local Scroll = package.loaded["hyprspoon.scroll"]
     if Scroll and Scroll.forget then Scroll.forget(id) end
@@ -761,6 +767,8 @@ local function sync(force, keepScratchpads)
 
     local desiredHidePIDs, desiredParkIDs = classifyHide(records, strategy)
 
+    local changed = 0 -- windows parked, brought back or unhidden
+
     -- Step A: Unhide apps that now have visible windows BEFORE unparking/tiling.
     local unhidAny = false
     local unhidPids = {}
@@ -775,6 +783,7 @@ local function sync(force, keepScratchpads)
             hiddenApps[pid] = nil
             unhidPids[pid] = true
             unhidAny = true
+            changed = changed + 1
             if Discover.noteUnhidden then Discover.noteUnhidden(pid) end
             if Scroll and Scroll.markUnparked then
                 for id in pairs(of) do
@@ -809,10 +818,12 @@ local function sync(force, keepScratchpads)
         if n then
             if desiredParkIDs[id] then
                 if force or not parked[id] then
+                    if not parked[id] then changed = changed + 1 end
                     park(win, n)
                 end
             else
                 if parked[id] then
+                    changed = changed + 1
                     unpark(win)
                 end
                 -- If this window belongs to an app we're about to hide, drop its border cleanly.
@@ -852,6 +863,7 @@ local function sync(force, keepScratchpads)
     forgetEmpty()
     Focus.invalidateWindowCache()
     save()
+    return changed
 end
 
 -- ---------------------------------------------------------------------------
@@ -1408,7 +1420,7 @@ function M.moveToWorkspaceSilent(n)
     claimAll()
 
     local id = win:id()
-    if not id then return end
+    if not id or onOwnSpace(id) then return end
     local current = of[id]
     if current == n then return end
     local from = (current and shown[current]) or pointerUUID()
@@ -1782,6 +1794,19 @@ end
 
 -- A window closed, or left for a full-screen Space or the Dock. It stays
 -- pinned (pruned in sync once it's gone for good).
+-- A floating group whose shown window has gone shows its next one, which has
+-- been parked behind it (tiled groups are the layout's: see reconcileTree).
+local function showPromoted()
+    local out = {}
+    for id in pairs(parked) do
+        if S.autoFloat[id] and Tree.setOf(id) and not isHidden(id) then out[#out + 1] = id end
+    end
+    for _, id in ipairs(out) do
+        local win = Util.windowFor(id)
+        if win then unpark(win) end
+    end
+end
+
 function M.forget(id)
     if not id then return end
     local had = of[id] ~= nil or parked[id] ~= nil
@@ -1789,6 +1814,7 @@ function M.forget(id)
     if not had then return end
     save()
     hideEmptyScratchpads()
+    showPromoted()
 end
 
 -- Displays came or went: workspaces of a missing display move to the
@@ -2120,7 +2146,7 @@ function M.sendWindowToWorkspace(win, n)
     n = number(n)
     if not n or not win then return false end
     local id = win:id()
-    if not id then return false end
+    if not id or onOwnSpace(id) then return false end
     refresh()
     local current = of[id]
     if current == n then return false end
@@ -2129,6 +2155,8 @@ function M.sendWindowToWorkspace(win, n)
     local targetUUID = displayOf(n)
     of[id] = n
     forgetScroll(id)
+    local set = Tree.setOf(id)
+    local front = set and set.windowID
     bringMembers(id, n)
     if current then
         local oldKey = "ws" .. tostring(current)
@@ -2149,6 +2177,11 @@ function M.sendWindowToWorkspace(win, n)
             win:moveToScreen(connected[shown[n]], false, true, 0)
         end
         if parked[id] then unpark(win) end
+        -- Its set comes along, showing another of the windows.
+        if front and front ~= id and of[front] == n and parked[front] then
+            local shownWin = Util.windowFor(front)
+            if shownWin then unpark(shownWin) end
+        end
     else
         pinned[id] = nil
         park(win, n)
@@ -2218,15 +2251,72 @@ function M.applyRule(win, rule)
     return changed
 end
 
+-- Puts every window back where its workspace has it. Returns how many were
+-- somewhere else; above 0, the caller should retile.
 function M.reconcile()
     refresh()
-    sync(true)
+    local changed = sync(true)
     local Scroll = package.loaded["hyprspoon.scroll"]
     if Scroll and Scroll.onWorkspaceShow then
         for _, n in pairs(active) do
-            Scroll.onWorkspaceShow("ws" .. tostring(n))
+            changed = changed + (Scroll.onWorkspaceShow("ws" .. tostring(n)) or 0)
         end
     end
+    return changed
+end
+
+-- Windows on show by our account that WindowServer has in a parking corner:
+-- a move that was lost, or an app that put its window back there.
+local function misplaced()
+    local frames = Util.native and Util.native("frames")
+    if not (frames and frames.bounds) then return {} end
+    local Scroll = package.loaded["hyprspoon.scroll"]
+    local ids, uuids = {}, {}
+    for id, n in pairs(of) do
+        local uuid = shown[n]
+        if uuid and connected[uuid] and not parked[id] and not groupHidden(id) and not nativeBackground(id)
+           and not (S.fullscreen and S.fullscreen[id]) and not (S.offSpace and S.offSpace[id])
+           and not (Scroll and Scroll.isAway and Scroll.isAway(id)) then
+            ids[#ids + 1], uuids[id] = id, uuid
+        end
+    end
+    local out = {}
+    for id, f in pairs(#ids > 0 and frames.bounds(ids) or {}) do
+        if inCorner(f, parkPoint(uuids[id], f), uuids[id]) then out[#out + 1] = id end
+    end
+    table.sort(out)
+    return out
+end
+
+-- Brings windows misplaced() found back: tiles by the caller's retile,
+-- others to the middle of their display.
+function M.bringIntoView(ids)
+    for _, id in ipairs(ids) do
+        local n = of[id]
+        local screen = n and shown[n] and connected[shown[n]]
+        S.applied[id], S.windowInfo[id] = nil, nil
+        local tiled = S.tilingEnabled and not S.autoFloat[id] and Tree.findByID(id) ~= nil
+            and not (S.untiled and S.untiled["ws" .. tostring(n)])
+        local win = Util.winByID[id]
+        if screen and not tiled and win and win:id() == id then
+            local f, sf = win:frame(), screen:frame()
+            if f then
+                settle()
+                Util.setFrame(win, { x = sf.x + (sf.w - f.w) / 2, y = sf.y + (sf.h - f.h) / 2, w = f.w, h = f.h }, 0)
+            end
+        end
+    end
+end
+
+-- A tab behind the one its set shows has no window of its own on screen.
+local function backgroundTab(id)
+    if nativeBackground(id) then return true end
+    local set = Tree.setOf(id)
+    if not set or set.windowID == id then return false end
+    for _, tab in ipairs(Tree.tabsOf(set, set.windowID) or {}) do
+        if tab == id then return true end
+    end
+    return false
 end
 
 -- Diagnostic snapshot for spoon.hyprspoon:doctor().
@@ -2236,13 +2326,14 @@ function M.diagnostics()
     for id in pairs(parked) do
         parkedCount = parkedCount + 1
         local n = of[id]
-        if n and shown[n] and not groupHidden(id) then
+        if n and shown[n] and not groupHidden(id) and not backgroundTab(id) and not onOwnSpace(id) then
             stranded[#stranded + 1] = id
         end
     end
     table.sort(stranded)
     return {
         strandedParked = stranded,
+        misplaced = misplaced(),
         parkedCount = parkedCount,
         workspaceCount = wsCount,
     }

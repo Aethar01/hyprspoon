@@ -1,8 +1,10 @@
 -- Stateful end-to-end invariant simulator: drives real Tree, Spaces, Layout,
 -- Discover, Scroll, Group, Master, and Float together across 300 deterministic
 -- adversarial operations (workspace switches, scratchpads, floats, groups,
--- layout switches, bogus windowDestroyed, display disconnects, wake reconciles)
--- and checks core visibility/parking invariants after every single step.
+-- layout switches, bogus windowDestroyed, display disconnects, wake reconciles,
+-- full screen, reloads, moves that get lost and errors thrown mid-pass) and
+-- checks core visibility/parking invariants after every single step.
+-- SIM_SEED=n runs another sequence: `for i in $(seq 200); do SIM_SEED=$i lua ...`.
 package.path = "./?.lua;" .. package.path
 
 local noop = function() end
@@ -45,6 +47,7 @@ local winFrames = {} -- id -> { x, y, w, h }
 local winScreen = {} -- id -> screen
 local focusedID = nil
 local nextWinID = 100
+local fullScreen = {} -- id -> true on a Space of its own
 
 local function screenForFrame(f)
     local cx = f.x + f.w / 2
@@ -67,8 +70,8 @@ local function createWin(screen)
         isStandard = function() return true end,
         isVisible = function() return true end,
         isMinimized = function() return false end,
-        isFullScreen = function() return false end,
-        application = function() return { name = function() return "App" .. (id % 5) end, bundleID = function() return "com.app." .. (id % 5) end } end,
+        isFullScreen = function() return fullScreen[id] == true end,
+        application = function() return { selectMenuItem = function() return true end, name = function() return "App" .. (id % 5) end, bundleID = function() return "com.app." .. (id % 5) end } end,
         frame = function()
             local f = winFrames[id]
             return f and { x = f.x, y = f.y, w = f.w, h = f.h } or nil
@@ -97,8 +100,20 @@ local function createWin(screen)
     return w
 end
 
+-- Settings outlive a reload, as copies.
+local function copy(v)
+    if type(v) ~= "table" then return v end
+    local out = {}
+    for k, x in pairs(v) do out[k] = copy(x) end
+    return out
+end
+local saved = {}
+
 hs = {
-    settings = { get = function() return nil end, set = noop },
+    settings = {
+        get = function(k) return copy(saved[k]) end,
+        set = function(k, v) saved[k] = copy(v) end,
+    },
     execute = function() return "sec = 1000" end,
     json = { encode = function() return "{}" end },
     screen = {
@@ -161,6 +176,7 @@ hs = {
                 bundleID = function() return "com.app." .. (pid - 2000) end,
                 allWindows = function() return wins end,
                 focusedWindow = function() return wins[1] end,
+                selectMenuItem = function() return true end,
             }
         end,
     },
@@ -185,8 +201,15 @@ hs = {
 -- Lightweight stubs for UI-only modules (bar/hud/border/slide/groupbar/hooks/ffm/drop).
 package.loaded["hyprspoon.bar"] = { update = noop, stop = noop }
 package.loaded["hyprspoon.hud"] = { update = noop, switched = noop, stop = noop }
+local throwIn = 0 -- Border.sync calls until one throws; 0 for never
+local function syncBorders()
+    if throwIn == 0 then return end
+    throwIn = throwIn - 1
+    if throwIn == 0 then error("injected") end
+end
+local fakes = {}
 package.loaded["hyprspoon.border"] = {
-    sync = noop, syncNow = noop, watch = noop, handOver = noop, forget = noop,
+    sync = syncBorders, syncNow = noop, watch = noop, handOver = noop, forget = noop,
     focused = noop, focusing = noop, unfocused = noop, ringFor = noop, stop = noop,
 }
 package.loaded["hyprspoon.slide"] = {
@@ -222,54 +245,73 @@ local fakeNativeFrames = {
 }
 package.loaded["hyprspoon.native.frames"] = fakeNativeFrames
 
-local S = require("hyprspoon.state")
-S.tilingEnabled = true
-S.cfg = {
-    debug = false,
-    reassertFocus = false,
-    minWidth = 240,
-    minHeight = 140,
-    namedWorkspaces = { "A" },
-    scratchpadScale = 0.9,
-    displays = { Primary = { 1, 2, 3 }, External = { 4, 5 } },
-    tiling = { innerGap = 8, outerGap = 8, minRatio = 0.2, maxRatio = 0.8 },
-    animations = { windows = { duration = 0 } },
-    scrolling = { width = 0.5, duration = 0 },
-    master = { ratio = 0.55, count = 1, side = "left" },
-    rules = {},
-    ignoreApps = {},
-}
-S.running = {
-    windowFilter = {
-        getWindows = function()
-            local out = {}
-            for id, w in pairs(liveWins) do
-                if not filterDropped[id] then out[#out + 1] = w end
-            end
-            table.sort(out, function(a, b) return a:id() < b:id() end)
-            return out
-        end,
-    },
-}
+local realPrint = print
+local printed = {}
+print = function(line) printed[#printed + 1] = tostring(line) end
 
-local Util = require("hyprspoon.util")
-local Tree = require("hyprspoon.tree")
-local Float = require("hyprspoon.float")
-local Focus = require("hyprspoon.focus")
-local Spaces = require("hyprspoon.spaces")
-local Scroll = require("hyprspoon.scroll")
-local Master = require("hyprspoon.master")
-local Discover = require("hyprspoon.discover")
-local Layout = require("hyprspoon.layout")
-local Group = require("hyprspoon.group")
-local Actions = require("hyprspoon.actions")
-local Tracker = require("hyprspoon.tracker")
+for name, mod in pairs(package.loaded) do
+    if name:match("^hyprspoon%.") then fakes[name] = mod end
+end
 
-Spaces.start()
-Tracker.start({})
+local S, Util, Tree, Float, Focus, Spaces, Scroll, Master, Discover, Layout, Group, Actions, Tracker, Health, Errors
+
+-- Loads every module anew and starts, as Hammerspoon does after a reload.
+local function load()
+    for name in pairs(package.loaded) do
+        if name:match("^hyprspoon%.") then package.loaded[name] = fakes[name] end
+    end
+    S = require("hyprspoon.state")
+    S.tilingEnabled = true
+    S.cfg = {
+        debug = false,
+        reassertFocus = false,
+        minWidth = 240,
+        minHeight = 140,
+        namedWorkspaces = { "A" },
+        scratchpadScale = 0.9,
+        displays = { Primary = { 1, 2, 3 }, External = { 4, 5 } },
+        tiling = { innerGap = 8, outerGap = 8, minRatio = 0.2, maxRatio = 0.8 },
+        animations = { windows = { duration = 0 } },
+        scrolling = { width = 0.5, duration = 0 },
+        master = { ratio = 0.55, count = 1, side = "left" },
+        rules = {},
+        ignoreApps = {},
+    }
+    S.running = {
+        windowFilter = {
+            getWindows = function()
+                local out = {}
+                for id, w in pairs(liveWins) do
+                    if not filterDropped[id] and not fullScreen[id] then out[#out + 1] = w end
+                end
+                table.sort(out, function(a, b) return a:id() < b:id() end)
+                return out
+            end,
+        },
+    }
+
+    Util = require("hyprspoon.util")
+    Tree = require("hyprspoon.tree")
+    Float = require("hyprspoon.float")
+    Focus = require("hyprspoon.focus")
+    Spaces = require("hyprspoon.spaces")
+    Scroll = require("hyprspoon.scroll")
+    Master = require("hyprspoon.master")
+    Discover = require("hyprspoon.discover")
+    Layout = require("hyprspoon.layout")
+    Group = require("hyprspoon.group")
+    Actions = require("hyprspoon.actions")
+    Tracker = require("hyprspoon.tracker")
+    Health = require("hyprspoon.health")
+    Errors = require("hyprspoon.errors")
+
+    Spaces.start()
+    Tracker.start({})
+end
+load()
 
 -- Deterministic PRNG (LCG).
-local seed = 0x5EED1234
+local seed = tonumber(os.getenv("SIM_SEED")) or 0x5EED1234
 local function rand(n)
     seed = (seed * 1103515245 + 12345) % 2147483648
     return (seed % n) + 1
@@ -292,7 +334,7 @@ local function checkInvariants(step, op)
     -- Every visible tiled window (not hidden, not scrolled away, not floating)
     -- must lie on screen, never stuck in a parking corner.
     for id, w in pairs(liveWins) do
-        if Spaces.workspaceOf(id) and not Spaces.isHidden(id) and not Scroll.isAway(id) and not S.autoFloat[id] then
+        if not fullScreen[id] and Spaces.workspaceOf(id) and not Spaces.isHidden(id) and not Scroll.isAway(id) and not S.autoFloat[id] then
             local f = winFrames[id]
             local uuid = Spaces.displayOf(Spaces.workspaceOf(id))
             local scr = uuid and hs.screen.find(uuid)
@@ -316,12 +358,23 @@ for _ = 1, 4 do
 end
 checkInvariants(0, "init")
 
+-- A minute of the health checks a running hyprspoon makes.
+local function heal()
+    clock = clock + 601 -- long enough since the last repair to try again
+    for _ = 1, 3 do
+        clock = clock + 20
+        Health.check()
+        clock = clock + 2
+        runTimers()
+    end
+end
+
 local layoutNames = { "bsp", "scrolling", "master", "monocle" }
 
 for step = 1, 300 do
     clock = clock + 0.5
     local ids = liveIDList()
-    local opIdx = rand(14)
+    local opIdx = rand(20)
     local op = ""
 
     if opIdx <= 2 and #ids < 12 then
@@ -336,7 +389,9 @@ for step = 1, 300 do
         local id = ids[rand(#ids)]
         liveWins[id] = nil
         filterDropped[id] = nil
+        fullScreen[id], S.fullscreen[id], S.offSpace[id] = nil, nil, nil
         Util.unretainWindow(id)
+        Util.forgetManagedWindows() -- in init.lua's order (forgetWindow)
         Tree.forget(id)
         Spaces.forget(id)
         Float.forgetFloat(id)
@@ -394,14 +449,91 @@ for step = 1, 300 do
     elseif opIdx == 12 then
         op = "toggleDisplay2"
         d2Connected = not d2Connected
-        if not d2Connected then pointerScreen = D1 end
+        if not d2Connected then
+            pointerScreen = D1
+            -- macOS moves a removed display's windows to one that's left.
+            for id, w in pairs(liveWins) do
+                if winScreen[id] == D2 then w:moveToScreen(D1) end
+            end
+        end
         Spaces.screensChanged()
-        Layout.tileNow(false)
+        Layout.scheduleRetile(true)
+        runTimers()
     elseif opIdx == 13 then
         op = "wakeReconcile"
         Tracker.reconcile()
         Util.forgetManagedWindows()
         Spaces.reconcile()
+        Layout.tileNow(false)
+    elseif opIdx == 14 and #ids > 0 then
+        op = "enterFullScreen"
+        local id = ids[rand(#ids)]
+        if not Spaces.isHidden(id) and not fullScreen[id] and not Scroll.isAway(id) then
+            fullScreen[id], S.fullscreen[id], S.offSpace[id] = true, true, true
+            Util.forgetManagedWindows()
+            Layout.holdForSpaceMove()
+            assert(Layout.isHeld(), "passes are held while a window goes full screen")
+            Layout.setAside(id)
+            Spaces.forget(id)
+            Scroll.forget(id)
+            Layout.tileNow(false)
+            runTimers() -- the Space change, and the retile it asks for
+        end
+    elseif opIdx == 15 then
+        op = "leaveFullScreen"
+        for _, id in ipairs(ids) do
+            if fullScreen[id] then
+                fullScreen[id], S.fullscreen[id], S.offSpace[id] = nil, nil, nil
+                Util.forgetManagedWindows()
+                Spaces.place(liveWins[id])
+                Layout.tileNow(true)
+                break
+            end
+        end
+    elseif opIdx == 16 then
+        op = "reload"
+        local before = {}
+        for _, id in ipairs(ids) do
+            if not fullScreen[id] then before[id] = Spaces.workspaceOf(id) end
+        end
+        Layout.stop()
+        Spaces.stop()
+        Scroll.stop()
+        Tracker.stop()
+        Util.stop()
+        Tree.stop()
+        timers = {}
+        filterDropped = {}
+        load()
+        for id in pairs(fullScreen) do S.fullscreen[id], S.offSpace[id] = true, true end
+        Layout.tileNow(false)
+        for id, n in pairs(before) do
+            assert(Spaces.workspaceOf(id) == n, string.format("step %d (reload): window %d went from %s to %s",
+                step, id, tostring(n), tostring(Spaces.workspaceOf(id))))
+        end
+    elseif opIdx == 17 and #ids > 0 then
+        op = "lostMove"
+        local id = ids[rand(#ids)]
+        local n = Spaces.workspaceOf(id)
+        if n and not Spaces.isHidden(id) and not Scroll.isAway(id) and not fullScreen[id] and not filterDropped[id] then
+            local uuid = Spaces.displayOf(n)
+            local f = uuid and hs.screen.find(uuid) and winFrames[id]
+            if f then
+                local p = Spaces.parkPoint(uuid, f)
+                f.x, f.y = p.x, p.y
+                heal()
+                assert(#Spaces.diagnostics().misplaced == 0,
+                    string.format("step %d (lostMove): window %d left in the corner", step, id))
+            end
+        end
+    elseif opIdx == 18 then
+        op = "errorMidPass"
+        throwIn = rand(3)
+        pcall(Spaces.gotoWorkspace, rand(d2Connected and 5 or 3))
+        pcall(Layout.tileNow, false)
+        throwIn = 0
+        heal()
+        Util.forgetManagedWindows()
         Layout.tileNow(false)
     else
         op = "filterRecover"
@@ -423,4 +555,4 @@ Layout.stop()
 Spaces.stop()
 Util.stop()
 
-print("E2E stateful simulator tests passed (300 steps)")
+realPrint("E2E stateful simulator tests passed (300 steps)")

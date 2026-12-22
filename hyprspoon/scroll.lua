@@ -868,18 +868,21 @@ end
 
 -- Called when workspace `key` becomes active (or displays change): any
 -- scrolled-away windows must be re-verified and parked immediately without
--- sliding across the screen.
+-- sliding across the screen. Returns how many there are.
 function M.onWorkspaceShow(key)
-    if not key then return end
+    if not key then return 0 end
+    local count = 0
     for _, a in pairs(away) do
         if a.key == key then
             cancelPark(a)
             a.parked = nil
+            count = count + 1
         end
     end
     if M.enabled(key) and S.trees and S.trees[key] then
         switching[key] = true
     end
+    return count
 end
 
 -- Re-parks a scrolled-away window if macOS or its app moved it out of the

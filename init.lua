@@ -48,6 +48,10 @@
 --   scroll    columns that scroll sideways, niri-style
 --   layouts   which layout each workspace uses, and cycling through them
 --   actions   the hotkey actions
+--   fit       windows' smallest sizes, and layouts that respect them
+--   standin   pictures of floating windows a tile has covered
+--   errors    failures in callbacks: recorded, contained, shown once
+--   health    checks for windows and flags left in the wrong state
 --   init      (this file) the Spoon: the public API, start and stop
 --
 -- Native modules (C/Objective-C, built with `make -C hyprspoon/native`),
@@ -105,6 +109,8 @@ local Switcher = require("hyprspoon.switcher")
 local Observer = require("hyprspoon.observer")
 local Fit = require("hyprspoon.fit")
 local StandIn = require("hyprspoon.standin")
+local Errors = require("hyprspoon.errors")
+local Health = require("hyprspoon.health")
 
 -- The public API. Actions are plain functions (no `self`), so they can be
 -- handed straight to hs.hotkey.bind; start and stop are Spoon methods.
@@ -436,55 +442,85 @@ local shutdownHooked = false
 local destroyTimers = {}
 local pendingDestroy = {} -- window id -> active destroy-verification timer
 
+-- What stop() does, in order. One step failing must not keep the ones after
+-- it from running: they put windows back, let go of event taps and save.
+local STOPS = {
+    { "health checks", function() Health.stop() end },
+    { "discovery", function() Discover.stop() end },
+    { "the window tracker", function() if Tracker.stop then Tracker.stop() end end },
+    { "checks on closing windows", function()
+        for t in pairs(destroyTimers) do t:stop() end
+        destroyTimers = {}
+        for _, t in pairs(pendingDestroy) do t:stop() end
+        pendingDestroy = {}
+    end },
+    { "the mouse tap", function() if S.running.mouseTap then S.running.mouseTap:stop() end end },
+    { "mouse drags", function() Mouse.stop() end },
+    { "drops", function() if Drop.stop then Drop.stop() end end },
+    { "the pointer tap", function() if S.running.moveTap then S.running.moveTap:stop() end end },
+    { "window events", function() if S.running.events then S.running.events.stop() end end },
+    { "the gesture tap", function() if S.running.gestureTap then S.running.gestureTap:stop() end end },
+    { "the scroll tap", function() if S.running.scrollTap then S.running.scrollTap:stop() end end },
+    { "the window filter", function() if S.running.windowFilter then S.running.windowFilter:unsubscribeAll() end end },
+    { "the PiP filter", function() if S.running.pipFilter then S.running.pipFilter:unsubscribeAll() end end },
+    { "watchers", function()
+        for _, name in ipairs({ "spaceWatcher", "screenWatcher", "sessionWatcher", "appearanceWatcher", "menuBarWatcher" }) do
+            if S.running[name] then S.running[name]:stop() end
+        end
+        for _, t in ipairs(S.running.screenTimers or {}) do t:stop() end
+        if S.running.ffmTimer then S.running.ffmTimer:stop() end
+    end },
+    { "window tracking", function() if Util.stop then Util.stop() end end },
+    { "slides", function() Slide.stop() end },
+    { "the switcher", function() Switcher.stop() end },
+    { "group bars", function() Groupbar.stop() end },
+    { "the layout", function() Layout.stop() end },
+    { "workspaces", function() Spaces.stop() end },
+    { "stand-ins", function() StandIn.stop() end },
+    { "floating windows", function() Float.stop() end },
+    { "resizing", function() Resize.stop() end },
+    { "focus", function() Focus.stop() end },
+    { "focus follows mouse", function() Ffm.stop() end },
+    { "swipes", function() Swipe.stop() end },
+    { "the menu bar", function() Bar.stop() end },
+    { "the indicators", function() Hud.stop() end },
+    { "the overview", function() Overview.stop() end },
+    { "borders", function() Border.stop() end },
+    { "hooks", function() Hooks.stop() end },
+    { "the layouts' save", function() Tree.stop() end }, -- last: flushes a pending save after the layout has stopped
+    { "timers", function() if Errors.stop then Errors.stop() end end },
+}
+
 -- Stops everything start() started (also run on reload and quit).
 function M.stop()
-    Discover.stop()
-    if Tracker.stop then Tracker.stop() end
-    for t in pairs(destroyTimers) do t:stop() end
-    destroyTimers = {}
-    for _, t in pairs(pendingDestroy) do t:stop() end
-    pendingDestroy = {}
-    if S.running.mouseTap then S.running.mouseTap:stop() end
-    Mouse.stop()
-    if Drop.stop then Drop.stop() end
-    if S.running.moveTap then S.running.moveTap:stop() end
-    if S.running.events then S.running.events.stop() end
-    if S.running.gestureTap then S.running.gestureTap:stop() end
-    if S.running.scrollTap then S.running.scrollTap:stop() end
-    if S.running.windowFilter then S.running.windowFilter:unsubscribeAll() end
-    if S.running.pipFilter then S.running.pipFilter:unsubscribeAll() end
-    if S.running.spaceWatcher then S.running.spaceWatcher:stop() end
-    if S.running.screenWatcher then S.running.screenWatcher:stop() end
-    if S.running.sessionWatcher then S.running.sessionWatcher:stop() end
-    if S.running.appearanceWatcher then S.running.appearanceWatcher:stop() end
-    if S.running.menuBarWatcher then S.running.menuBarWatcher:stop() end
-    for _, t in ipairs(S.running.screenTimers or {}) do t:stop() end
-    if S.running.ffmTimer then S.running.ffmTimer:stop() end
-    if Util.stop then Util.stop() end
-    Slide.stop()
-    Switcher.stop()
-    Groupbar.stop()
-    Layout.stop()
-    Spaces.stop()
-    StandIn.stop()
-    Float.stop()
-    Resize.stop()
-    Focus.stop()
-    Ffm.stop()
-    Swipe.stop()
-    Bar.stop()
-    Hud.stop()
-    Overview.stop()
-    Border.stop()
-    Hooks.stop()
-    Tree.stop() -- last: flushes a pending save after the layout has stopped
+    for _, step in ipairs(STOPS) do Errors.try("stopping " .. step[1], step[2]) end
     S.windowInfo = {}
     S.fullscreen = {}
     S.offSpace = {}
     S.applied = {}
     S.floatingFrames = {}
     S.slots = {}
+    S.applyingLayout = false
+    S.instantLayout = nil
     S.running = {}
+end
+
+-- spoon.hyprspoon:doctor([fix]) -> report table.
+-- Inspects runtime invariants (windows parked on active workspaces or out of
+-- sight, apps rescued from hs.window.filter, stuck state flags, pending AX
+-- retries, disabled native features and errors so far); see
+-- hyprspoon/health.lua. With `fix = true`, reconciles and re-tiles.
+function M.doctor(fix)
+    if fix == M then fix = false end -- allow both doctor(true) and :doctor(true)
+    if fix then Health.repair(Health.report()) end
+    local report = Health.report()
+    print(string.format(
+        "hyprspoon doctor: %s (running=%s, workspaces=%d, parked=%d, stranded=%d, misplaced=%d, retained=%d, adoptedApps=%d, kindRetry=%d, disabled=%d, errors=%d)",
+        report.healthy and "OK" or "ISSUES",
+        tostring(report.running), report.workspaceCount, report.parkedCount,
+        #report.strandedParked, #report.misplaced, #report.retainedWindows, #report.adoptedApps,
+        #report.kindRetry, #report.disabled, report.errors.total))
+    return report
 end
 
 -- spoon.hyprspoon:rescue() -> number of parked windows brought back.
@@ -496,54 +532,6 @@ end
 -- call from their Space. Only saved IDs from this boot are used; a frame
 -- off every connected display is centred on the primary one. If stopped,
 -- hyprspoon stays stopped.
--- spoon.hyprspoon:doctor([fix]) -> report table.
--- Inspects runtime invariants (windows parked on active workspaces, apps
--- rescued from hs.window.filter, stuck state flags, pending AX retries, and
--- disabled native features). With `fix = true`, reconciles and re-tiles.
-function M.doctor(fix)
-    if fix == M then fix = false end -- allow both doctor(true) and :doctor(true)
-    if fix then
-        if S.dragState and hs.mouse and hs.mouse.getButtons
-           and not hs.mouse.getButtons()[S.dragState.button] then
-            Mouse.stop()
-        end
-        if Tracker.reconcile then Tracker.reconcile() end
-        Util.forgetManagedWindows()
-        if Spaces.reconcile then Spaces.reconcile() end
-        if Layout.scheduleRetile then Layout.scheduleRetile(true) end
-    end
-    local ws = Spaces.diagnostics and Spaces.diagnostics() or { strandedParked = {}, parkedCount = 0, workspaceCount = 0 }
-    local util = Util.diagnostics and Util.diagnostics() or { retained = {}, kindRetry = {}, inGetWindows = false }
-    local adopted = Tracker.status and Tracker.status() or {}
-    local stuck = {
-        applyingLayout = S.applyingLayout == true,
-        dragState = S.dragState ~= nil,
-        layoutHeld = Layout.isHeld and Layout.isHeld() or false,
-        overviewOpen = S.overviewOpen == true,
-        inGetWindows = util.inGetWindows == true,
-    }
-    local anyStuck = stuck.applyingLayout or stuck.dragState or stuck.layoutHeld or stuck.inGetWindows
-    local report = {
-        running = S.running.windowFilter ~= nil,
-        healthy = #ws.strandedParked == 0 and #util.kindRetry == 0 and not anyStuck,
-        strandedParked = ws.strandedParked,
-        parkedCount = ws.parkedCount,
-        workspaceCount = ws.workspaceCount,
-        retainedWindows = util.retained,
-        adoptedApps = adopted,
-        kindRetry = util.kindRetry,
-        stuck = stuck,
-        disabled = Util.disabledFeatures and Util.disabledFeatures() or {},
-    }
-    print(string.format(
-        "hyprspoon doctor: %s (running=%s, workspaces=%d, parked=%d, stranded=%d, retained=%d, adoptedApps=%d, kindRetry=%d, disabled=%d)",
-        report.healthy and "OK" or "ISSUES",
-        tostring(report.running), report.workspaceCount, report.parkedCount,
-        #report.strandedParked, #report.retainedWindows, #report.adoptedApps,
-        #report.kindRetry, #report.disabled))
-    return report
-end
-
 function M.rescue()
     local running = S.running.windowFilter ~= nil
     S.tilingEnabled = false
@@ -587,10 +575,12 @@ function M:start(opts)
         shutdownHooked = true
         local previous = hs.shutdownCallback
         hs.shutdownCallback = function()
+            -- Each on its own: whatever else fails, no window may be left
+            -- parked where it can't be reached.
             if S.running.windowFilter then
-                Spaces.rememberTitles()
-                Spaces.unparkAll()
-                Scroll.bringBack()
+                Errors.try("bringing windows back", Spaces.unparkAll)
+                Errors.try("bringing columns back", Scroll.bringBack)
+                Errors.try("saving window titles", Spaces.rememberTitles)
                 M.stop()
             end
             if previous then previous() end
@@ -607,18 +597,18 @@ function M:start(opts)
         Mouse.mouseTypes.leftMouseUp,
         Mouse.mouseTypes.rightMouseDown,
         Mouse.mouseTypes.rightMouseUp,
-    }, Mouse.onMouseEvent):start()
+    }, Errors.guard("a mouse click", Mouse.onMouseEvent)):start()
 
     Ffm.start()
-    S.running.sessionWatcher = hs.caffeinate.watcher.new(Ffm.onSessionEvent):start()
+    S.running.sessionWatcher = hs.caffeinate.watcher.new(Errors.guard("waking or unlocking", Ffm.onSessionEvent)):start()
 
     if S.cfg.swipe or Scroll.swipeFingers() or (Overview.swipeFingers and Overview.swipeFingers()) then
         S.running.gestureTap = hs.eventtap.new({ hs.eventtap.event.types.gesture },
-            Swipe.onGesture):start()
+            Errors.guard("a swipe", Swipe.onGesture)):start()
     end
     if Scroll.wheelMods() then
         S.running.scrollTap = hs.eventtap.new({ hs.eventtap.event.types.scrollWheel },
-            Scroll.onScrollWheel):start()
+            Errors.guard("a scroll", Scroll.onScrollWheel)):start()
     end
 
     local filter = nil
@@ -703,6 +693,7 @@ function M:start(opts)
         end
         Focus.invalidateWindowCache()
     end
+    onWindowFocused = Errors.guard("a focus change", onWindowFocused)
     filter:subscribe(hs.window.filter.windowFocused, onWindowFocused)
 
     filter:subscribe(hs.window.filter.windowUnfocused, function(win)
@@ -725,6 +716,7 @@ function M:start(opts)
             end
         end
     end
+    onTitleChanged = Errors.guard("a title change", onTitleChanged)
     if hs.window.filter.windowTitleChanged
        and ((S.cfg.group and S.cfg.group.bar) or (Util.hasTitleRules and Util.hasTitleRules())) then
         filter:subscribe(hs.window.filter.windowTitleChanged, onTitleChanged)
@@ -760,6 +752,8 @@ function M:start(opts)
         Resize.onWindowMoved(win)
     end
 
+    onWindowMoved = Errors.guard("a window moving", onWindowMoved)
+
     -- As WindowServer reports them with hyprspoon.native.events, else from the
     -- filter, which holds each move back half a second. Only our windows.
     local events = Util.native("events")
@@ -782,7 +776,7 @@ function M:start(opts)
             end
         end)
         -- New windows are placed the moment WindowServer has them.
-        if events.created then events.created(Layout.windowCreated) end
+        if events.created then events.created(Errors.guard("a window being created", Layout.windowCreated)) end
         S.running.events = events
     else
         if Util.disableFeature then
@@ -803,6 +797,9 @@ function M:start(opts)
             pendingDestroy[id] = nil
         end
         if Util.unretainWindow then Util.unretainWindow(id) end
+        -- First: emptying a scratchpad below lays its display out at once,
+        -- and must not find this window in the list still.
+        Util.forgetManagedWindows()
         Discover.cancelLayoutCheck(id)
         S.fullscreen[id], S.offSpace[id], S.slots[id] = nil, nil, nil
         S.pseudoAway[id] = nil
@@ -932,6 +929,7 @@ function M:start(opts)
         end
         completeDestroy(id, win)
     end
+    onWindowDestroyed = Errors.guard("a window closing", onWindowDestroyed)
     filter:subscribe(hs.window.filter.windowDestroyed, onWindowDestroyed)
 
     -- Retile when the set of manageable windows changes.
@@ -997,9 +995,12 @@ function M:start(opts)
            and Spaces.consumeUnhiding then
             local prev = S.instantLayout
             S.instantLayout = true
-            local consumed = Spaces.consumeUnhiding(win)
-            if consumed then
+            local _, consumed = Errors.try("an app coming back", function()
+                if not Spaces.consumeUnhiding(win) then return false end
                 Layout.tileNow(true)
+                return true
+            end)
+            if consumed then
                 S.instantLayout = prev
                 Layout.scheduleRecheck()
                 if S.overviewOpen and Overview.refresh then Overview.refresh() end
@@ -1025,6 +1026,7 @@ function M:start(opts)
         Layout.scheduleRecheck()
         if S.overviewOpen and Overview.refresh then Overview.refresh() end
     end
+    onWindowArrived = Errors.guard("a window arriving", onWindowArrived)
     filter:subscribe({
         hs.window.filter.windowAllowed,
         hs.window.filter.windowCreated,
@@ -1093,6 +1095,7 @@ function M:start(opts)
         Layout.scheduleRecheck()
         if S.overviewOpen and Overview.refresh then Overview.refresh() end
     end
+    onWindowLeft = Errors.guard("a window leaving", onWindowLeft)
     filter:subscribe({
         hs.window.filter.windowRejected,
         hs.window.filter.windowHidden,
@@ -1120,15 +1123,15 @@ function M:start(opts)
 
     -- Workspaces don't use Spaces, but full-screen windows still get their
     -- own: the window list changes going in and out of one.
-    S.running.spaceWatcher = hs.spaces.watcher.new(function()
+    S.running.spaceWatcher = hs.spaces.watcher.new(Errors.guard("a Space change", function()
         Util.forgetManagedWindows()
         Focus.invalidateWindowCache()
         Layout.spaceChanged()
-    end):start()
+    end)):start()
 
     -- macOS moves windows off a removed display (and back onto a returning
     -- one) a while after announcing the change, so look again once it has.
-    S.running.screenWatcher = hs.screen.watcher.new(function()
+    S.running.screenWatcher = hs.screen.watcher.new(Errors.guard("a display change", function()
         Overview.stop()
         Profiles.refresh()
         Hooks.fire("display")
@@ -1142,7 +1145,7 @@ function M:start(opts)
                 Layout.scheduleRetile(true)
             end)
         end
-    end):start()
+    end)):start()
 
     Slide.start()
     Spaces.start()
@@ -1159,6 +1162,7 @@ function M:start(opts)
     end
     Layout.scheduleRetile(true)
     Hooks.start()
+    Health.start()
     return M
 end
 
