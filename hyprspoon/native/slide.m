@@ -379,6 +379,17 @@ static CGRect displaysBounds(void) {
     return all;
 }
 
+// Whether all of `r` is on one display.
+static bool onOneDisplay(CGRect r) {
+    CGDirectDisplayID displays[16];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess) return false;
+    for (uint32_t i = 0; i < count; i++) {
+        if (CGRectContainsRect(CGDisplayBounds(displays[i]), r)) return true;
+    }
+    return false;
+}
+
 static bool isActiveDisplayBounds(CGRect display) {
     CGDirectDisplayID displays[16];
     uint32_t count = 0;
@@ -484,22 +495,31 @@ static CGImageRef captureOn(int connection, uint32_t *wids, int count, CGRect *b
 // full window bounds (including parts hanging off the display edge or parked).
 // Falls back to display-clipped `captureOnClipped` if WindowServer returns NULL
 // or an image whose dimensions disagree with the unclipped bounds.
+// Windows wholly on a display have nothing to unclip and take the plain
+// capture: CAPTURE_FULL_BOUNDS overrides CAPTURE_NOMINAL, and four times the
+// pixels hold the overlay back long enough to see a new window where its app
+// opened it.
 static CGImageRef captureUnclipped(int connection, uint32_t *wids, int count, CGRect *bounds,
                                    int *outCount, uint32_t *outWids, CGRect *outRects, int maxOut) {
     CGRect area = CGRectNull;
     uint32_t keptWids[128];
     CGRect keptRects[128];
     int keptCount = 0;
+    bool hanging = false;
     for (int i = 0; i < count && keptCount < 128; i++) {
         CGRect raw;
         if (SLSGetWindowBounds(connection, wids[i], &raw) != kCGErrorSuccess) continue;
         if (!validRect(raw)) continue;
+        if (!hanging) hanging = !onOneDisplay(raw);
         keptWids[keptCount] = wids[i];
         keptRects[keptCount] = raw;
         keptCount++;
         area = CGRectUnion(area, raw);
     }
     if (keptCount == 0 || !validRect(area)) return NULL;
+    if (!hanging) {
+        return captureOnClipped(connection, wids, count, CGRectZero, bounds, false, outCount, outWids, outRects, maxOut);
+    }
     CFArrayRef list = SLSHWCaptureWindowList(connection, keptWids, keptCount, CAPTURE_UNCLIPPED);
     CGImageRef image = NULL;
     if (list) {

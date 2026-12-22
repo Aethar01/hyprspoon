@@ -164,12 +164,15 @@ function M.isFixedSize(win, frameOverride)
     if fixedWindows[id] then return true end
     local bid = type(win) ~= "number" and bundleOf(win) or nil
     if not bid then return false end
-    local frame = frameOverride or (type(win) ~= "number" and win.frame and win:frame())
-    if not frame then return false end
+    -- The frame is read only for an app with a hint: it asks the app, and
+    -- every new window comes through here before it's placed.
+    local frame = frameOverride
     for i = #fixedAppHints, 1, -1 do
         local h = fixedAppHints[i]
-        if h.bundleID == bid and fixedMatches(h, frame) then
-            return true
+        if h.bundleID == bid then
+            frame = frame or (win.frame and win:frame())
+            if not frame then return false end
+            if fixedMatches(h, frame) then return true end
         end
     end
     return false

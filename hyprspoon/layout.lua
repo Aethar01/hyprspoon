@@ -1528,12 +1528,16 @@ local BSP_RETILE_DELAY = 0.06
 -- A window that opens exactly over another of its app's windows may be a new
 -- native tab, which the app's window list only settles on a moment later.
 -- Anything else can be placed the moment it appears.
+local function boundsOf(win, id)
+    local frames = Util.native and Util.native("frames")
+    local wsBounds = frames and frames.bounds and frames.bounds({ id })
+    return (wsBounds and wsBounds[id]) or win:frame()
+end
+
 local function mayBeTab(win)
     local id, pid = win:id(), win:pid()
     if not id or not pid then return false end
-    local frames = Util.native and Util.native("frames")
-    local wsBounds = frames and frames.bounds and frames.bounds({ id })
-    local f = (wsBounds and wsBounds[id]) or win:frame()
+    local f = boundsOf(win, id)
     if not f then return false end
     for _, other in ipairs(Util.managedWindows()) do
         local oid = other:id()
@@ -1649,6 +1653,41 @@ local function windowArrivedNow(win)
         justCreated[id] = { pid = win:pid(), at = hs.timer.secondsSinceEpoch() }
     end
     flushRetile()
+end
+
+-- A new window that may be a native tab (mayBeTab) waits behind the usual
+-- delay. Some apps (Ghostty) open a window right over their last one and only
+-- then cascade it, so it can look like one for its first few milliseconds: look
+-- again until the retile, and place it as soon as it has been cascaded: the same
+-- size, moved sideways (all it can do at the top of the display). Not once
+-- mayBeTab says no: a tab taking over has the old one leave from under it, and
+-- must go on waiting for the handoff.
+local TAB_LOOK_AGAIN = 0.005
+local tabWatches = {} -- window id -> timer
+
+local function stopTabWatch(id)
+    if tabWatches[id] then tabWatches[id]:stop() end
+    tabWatches[id] = nil
+end
+
+local function watchMaybeTab(win)
+    local id = win and win:id()
+    if not id then return end
+    stopTabWatch(id)
+    local from = boundsOf(win, id)
+    if not from then return end
+    local function look()
+        tabWatches[id] = nil
+        if not (retileTimer and retilePending) or retileHold or win:id() ~= id then return end
+        local f = boundsOf(win, id)
+        if f and math.abs(f.x - from.x) > 1
+           and math.abs(f.w - from.w) <= 1 and math.abs(f.h - from.h) <= 1 then
+            windowArrivedNow(win)
+        else
+            tabWatches[id] = hs.timer.doAfter(TAB_LOOK_AGAIN, look)
+        end
+    end
+    tabWatches[id] = hs.timer.doAfter(TAB_LOOK_AGAIN, look)
 end
 
 -- Any window being created (menus, tooltips) lands here, so recording its
@@ -1877,6 +1916,7 @@ local function stop()
     pseudoRuled = {}
     justCreated = {}
     recentCreated = {}
+    for id in pairs(tabWatches) do stopTabWatch(id) end
     snapNew = {}
     captureTiled = {}
     retileSerial = {}
@@ -1888,6 +1928,7 @@ local function forget(id)
         pseudoRuled[id] = nil
         justCreated[id] = nil
         recentCreated[id] = nil
+        stopTabWatch(id)
         snapNew[id] = nil
         Fit.forget(id)
     end
@@ -1911,6 +1952,7 @@ M.windowCreated = windowCreated
 M.wasRecentlyCreated = wasRecentlyCreated
 M.markNewWindow = markNewWindow
 M.windowArrivedNow = windowArrivedNow
+M.watchMaybeTab = watchMaybeTab
 M.snapshotChanged = snapshotChanged
 M.windowGone = windowGone
 M.scheduleRecheck = scheduleRecheck
