@@ -628,6 +628,277 @@ end
 S.instantLayout = nil
 screens[2] = nil
 
+-- ---------------------------------------------------------------------------
+-- In-scrolling fullscreen (niri's fullscreen-window)
+-- ---------------------------------------------------------------------------
+
+do
+    local fresh = {}
+    for id = 1, 4 do fresh[id] = { L(id) } end
+    S.trees.ws1 = Scroll.build(fresh)
+    S.cfg.scrolling.peek = nil
+    focus(1)
+    for _, tm in ipairs(timers) do tm.fn() end
+    timers = {}
+
+    -- Fullscreen column 1 fills the whole display (no outerGap, no peek).
+    assert(Scroll.toggleFullScreen(byID[1]), "fullscreen-window")
+    arrange()
+    local r1 = rectOf(1)
+    assert(r1 and r1.x == 0 and r1.y == 0 and r1.w == 1000 and r1.h == 800,
+        "1 fills display frame, got " .. (r1 and string.format("%d,%d %dx%d", r1.x, r1.y, r1.w, r1.h) or "nil"))
+    assert(appliedIDs() == "1", "1 alone in view while fullscreen, got " .. appliedIDs())
+    assert(Scroll.isAway(2) and Scroll.isAway(3), "neighbours parked while 1 is fullscreen")
+    assert(Scroll.isFilling(1) and not Scroll.isFilling(2), "isFilling reports only fullscreen column")
+
+    -- Focusing right shows column 2 while keeping column 1 fullscreen!
+    focused = {}
+    assert(Scroll.focus(byID[1], "right") and focused[1] == 2, "focus right from fullscreen")
+    Util.focusHistory = { 2, 1 }
+    arrange()
+    assert(leaves()[1].fullScreen == true, "1 stays fullscreen when focusing right")
+    assert(Scroll.isFilling(1) and not Scroll.isFilling(2), "1 is still filling")
+    local r2 = rectOf(2)
+    r1 = rectOf(1)
+    assert(r2 and r2.x == 505 and r2.y == 10 and r2.w == 485 and r2.h == 780,
+        "2 on show at right half, got " .. (r2 and string.format("%d,%d %dx%d", r2.x, r2.y, r2.w, r2.h) or "nil"))
+    assert(r1 and r1.x == -505 and r1.y == 0 and r1.w == 1000 and r1.h == 800,
+        "1 keeps fullscreen size hanging left, got " .. (r1 and string.format("%d,%d %dx%d", r1.x, r1.y, r1.w, r1.h) or "nil"))
+
+    -- Focusing right again moves 1 completely off-screen, still fullscreen.
+    Scroll.focus(byID[2], "right")
+    Util.focusHistory = { 3, 2, 1 }
+    arrange()
+    assert(Scroll.isAway(1) and appliedIDs() == "2,3", "1 away, 2 and 3 in view, got " .. appliedIDs())
+    assert(leaves()[1].fullScreen == true, "1 still fullscreen while away")
+
+    -- Focusing back left to 2 then 1 restores 1 to full display!
+    Scroll.focus(byID[3], "left")
+    Util.focusHistory = { 2, 3, 1 }
+    arrange()
+    Scroll.focus(byID[2], "left")
+    Util.focusHistory = { 1, 2, 3 }
+    arrange()
+    r1 = rectOf(1)
+    assert(r1 and r1.x == 0 and r1.y == 0 and r1.w == 1000 and r1.h == 800 and appliedIDs() == "1",
+        "back to 1: still fullscreen on the whole display")
+
+    -- Multiple fullscreen columns side by side: switching between them keeps both fullscreen.
+    Scroll.focus(byID[1], "right")
+    Util.focusHistory = { 2, 1 }
+    arrange()
+    assert(Scroll.toggleFullScreen(byID[2]), "2 fullscreen too")
+    arrange()
+    assert(appliedIDs() == "2" and rectOf(2).x == 0 and rectOf(2).w == 1000, "2 fills display")
+    assert(Scroll.isAway(1) and Scroll.isAway(3), "both neighbours parked")
+    assert(Scroll.isFilling(1) and Scroll.isFilling(2), "both 1 and 2 remain fullscreen")
+    Scroll.focus(byID[2], "left")
+    Util.focusHistory = { 1, 2 }
+    arrange()
+    assert(appliedIDs() == "1" and rectOf(1).x == 0 and rectOf(1).w == 1000 and Scroll.isAway(2),
+        "back to 1 fullscreen, 2 parked")
+
+    -- Fullscreen ignores peek struts too; scrolling away restores peek.
+    S.cfg.scrolling.peek = 50
+    arrange()
+    r1 = rectOf(1)
+    assert(r1 and r1.x == 0 and r1.w == 1000 and appliedIDs() == "1", "fullscreen covers peek")
+    S.cfg.scrolling.peek = nil
+
+    -- toggleFullWidth on a fullscreen column switches to full-width inside gaps.
+    assert(Scroll.toggleFullWidth(byID[1]), "switch fullscreen -> maximize-column")
+    arrange()
+    assert(not leaves()[1].fullScreen and leaves()[1].fullWidth == true, "now fullWidth, not fullScreen")
+    assert(not Scroll.isFilling(1), "no longer filling")
+    r1 = rectOf(1)
+    assert(r1 and r1.x == 10 and r1.y == 10 and r1.w == 980 and r1.h == 780, "maximized inside outer gaps")
+    Scroll.toggleFullWidth(byID[1])
+    Scroll.toggleFullScreen(byID[2])
+    arrange()
+    assert(not Scroll.isFilling(1) and not Scroll.isFilling(2), "both back to normal")
+
+    -- Adopt and resize ignore an actively fullscreen column.
+    focus(1)
+    Scroll.toggleFullScreen(byID[1])
+    arrange()
+    assert(not Scroll.adopt(leaves()[1], "ws1", { w = 700, h = 780 }), "fullscreen column ignores adopt")
+    Scroll.resize(leaves()[1], "ws1", -10, 0)
+    assert(leaves()[1].columnWidth == nil and leaves()[1].fullScreen == true, "fullscreen column ignores resize")
+    Scroll.toggleFullScreen(byID[1])
+    arrange()
+
+    -- Stacked column [1, 2] with 1 fullscreen: 2 parks immediately; focus right
+    -- keeps 1 fullscreen; focus down reveals [1, 2] stacked normally.
+    S.trees.ws1 = Scroll.build({ { L(1), L(2) }, { L(3) } })
+    focus(1)
+    Scroll.toggleFullScreen(byID[1])
+    arrange()
+    assert(appliedIDs() == "1" and rectOf(1).w == 1000 and rectOf(1).h == 800, "1 fills display in stacked col")
+    assert(Scroll.isAway(2) and Scroll.isFilling(1), "covered sibling 2 parked away")
+    Scroll.focus(byID[1], "right")
+    Util.focusHistory = { 3, 1, 2 }
+    arrange()
+    assert(Scroll.isFilling(1) and Scroll.isAway(2), "scrolling right keeps 1 fullscreen and 2 parked")
+    Scroll.focus(byID[3], "left")
+    Util.focusHistory = { 1, 3, 2 }
+    arrange()
+    assert(appliedIDs() == "1" and Scroll.isFilling(1), "back left returns to 1 fullscreen")
+    Scroll.focus(byID[1], "down")
+    Util.focusHistory = { 2, 1, 3 }
+    arrange()
+    assert(not Scroll.isFilling(1) and not Scroll.isAway(2), "focus down shows stacked column")
+    assert(rectOf(1).h == 385 and rectOf(2).h == 385, "both stacked windows share height")
+end
+
+-- ---------------------------------------------------------------------------
+-- Workspace switch re-parking (away windows never stay misplaced on screen)
+-- ---------------------------------------------------------------------------
+
+do
+    S.trees.ws1 = Scroll.build({ { L(1) }, { L(2) }, { L(3) }, { L(4) } })
+    focus(1)
+    for _, tm in ipairs(timers) do tm.fn() end
+    timers = {}
+    assert(Scroll.isAway(3) and Scroll.isAway(4), "3 and 4 parked")
+
+    -- Normally, already-parked away windows are skipped (no redundant moves).
+    arrange()
+    assert(#moves == 0, "no redundant moves while parked")
+
+    -- onWorkspaceShow clears parked status and snaps away windows straight to
+    -- the corner on the next arrange (no slide to edge, no timers).
+    Scroll.onWorkspaceShow("ws1")
+    timers = {}
+    arrange()
+    assert(#moves == 2 and #timers == 0, "re-parked both away windows immediately on workspace show")
+    for _, m in ipairs(moves) do
+        assert(m.duration == 0 and m.rect.x == 999 and m.rect.y == 799, "snapped straight to corner")
+    end
+
+    -- markUnparked forces a single away window to re-park on next arrange.
+    Scroll.markUnparked(3)
+    arrange()
+    assert(#moves == 1 and moves[1].id == 3 and moves[1].duration == 0 and moves[1].rect.x == 999,
+        "markUnparked re-parks window 3")
+
+    -- repark re-parks an away window if macOS/its app moved it out of the corner.
+    local frame3 = { x = 30, y = 30, w = 485, h = 780 }
+    byID[3].frame = function() return frame3 end
+    moves = {}
+    Scroll.repark(byID[3])
+    assert(#moves == 1 and moves[1].id == 3 and moves[1].rect.x == 999 and moves[1].rect.y == 799,
+        "repark moves clamped window back to corner")
+    frame3 = { x = 999, y = 799, w = 485, h = 780 }
+    moves = {}
+    Scroll.repark(byID[3])
+    assert(#moves == 0, "repark skips window already in corner")
+end
+
+-- captureRetile scrolling right from a fullscreen column: the incoming column
+-- stays away while capture is pending, and Border.focused is re-confirmed once
+-- it's placed.
+do
+    local Border = package.loaded["hyprspoon.border"]
+    local borderFocused = {}
+    Border.focused = function(w) borderFocused[#borderFocused + 1] = w:id() end
+    S.trees.ws1 = Scroll.build({ { L(1) }, { L(2) }, { L(3) } })
+    focus(1)
+    Scroll.toggleFullScreen(byID[1])
+    arrange()
+    for _, tm in ipairs(timers) do tm.fn() end
+    timers = {}
+    assert(Scroll.isAway(2), "2 starts away")
+
+    captureOn = true
+    S.ffmFocusedID = 2
+    Util.focusHistory = { 2, 1 }
+    Scroll.reveal(2)
+    arrange()
+    assert(Scroll.isAway(2), "2 stays away while captureRetile is pending")
+    borderFocused = {}
+    captured.apply(true)
+    assert(not Scroll.isAway(2), "2 is back once placed")
+    assert(borderFocused[#borderFocused] == 2, "Border.focused re-confirmed for incoming focused window")
+    captureOn, captured = false, nil
+    S.ffmFocusedID = nil
+    Border.focused = nil
+end
+
+-- Trailing empty space clamping: deleting the last column (or shrinking it)
+-- pulls the strip back so no empty space is left to the right while earlier
+-- columns are hidden to the left.
+do
+    S.trees.ws1 = Scroll.build({ { L(1) }, { L(2) }, { L(3) } })
+    focus(1)
+    focus(3) -- view.x = 495 (showing 2 on left, 3 on right; 1 away left)
+    assert(Scroll.signature("ws1") == "|scroll 495", "3rd column at right, got " .. Scroll.signature("ws1"))
+    -- Delete column 3 (without openedFrom restore): view must pull back to 0
+    -- so column 1 returns on the left and column 2 moves to the right half!
+    local c = Scroll.columns(S.trees.ws1)
+    table.remove(c, 3)
+    S.trees.ws1 = Scroll.build(c)
+    Util.focusHistory = { 2, 1 }
+    arrange()
+    assert(Scroll.signature("ws1") == "|scroll 0", "clamped to eliminate empty space right, got " .. Scroll.signature("ws1"))
+    assert(appliedIDs() == "1,2" and rectOf(1).x == 10 and rectOf(2).x == 505,
+        "1 returns on left, 2 moves to right half")
+
+    -- Same with 4 columns -> delete 4th: view clamps from 990 to 495 (2 on left, 3 on right).
+    S.trees.ws1 = Scroll.build({ { L(1) }, { L(2) }, { L(3) }, { L(4) } })
+    focus(1)
+    focus(4)
+    assert(Scroll.signature("ws1") == "|scroll 990", "4th column at right")
+    c = Scroll.columns(S.trees.ws1)
+    table.remove(c, 4)
+    S.trees.ws1 = Scroll.build(c)
+    Util.focusHistory = { 3, 2, 1 }
+    arrange()
+    assert(Scroll.signature("ws1") == "|scroll 495", "4->3 clamps to 495, got " .. Scroll.signature("ws1"))
+    assert(appliedIDs() == "2,3" and rectOf(2).x == 10 and rectOf(3).x == 505, "2 on left, 3 on right")
+
+    -- Explicit center-column on column 1 is NOT overridden by clamping.
+    focus(1)
+    Scroll.center(byID[1])
+    arrange()
+    assert(rectOf(1).x > 100, "explicit center on first column is preserved")
+end
+
+-- Hanging detection: a partially off-edge column reports isHanging == true.
+do
+    S.trees.ws1 = Scroll.build({ { L(1) }, { L(2) }, { L(3) } })
+    focus(1)
+    Scroll.toggleFullScreen(byID[1])
+    arrange()
+    assert(not Scroll.isHanging(1), "fullscreen column wholly on display is not hanging")
+    Scroll.focus(byID[1], "right")
+    Util.focusHistory = { 2, 1 }
+    arrange()
+    assert(Scroll.isHanging(1) and not Scroll.isHanging(2), "fullscreen column hanging left reports isHanging")
+    Scroll.toggleFullScreen(byID[1])
+    arrange()
+    assert(not Scroll.isHanging(1), "back wholly on display: not hanging")
+end
+
+-- Direct column jumps, moveColumnToIndex, and resetWindowHeight.
+do
+    S.trees.ws1 = Scroll.build({ { L(1), L(2) }, { L(3) }, { L(4) } })
+    focus(1)
+    Scroll.resize(leaves()[1], "ws1", 0, 20)
+    arrange()
+    assert(leaves()[1].windowHeight ~= nil, "custom height set")
+    Scroll.resetWindowHeight(byID[1])
+    arrange()
+    assert(leaves()[1].windowHeight == nil and rectOf(1).h == 385 and rectOf(2).h == 385,
+        "resetWindowHeight restores even heights")
+
+    focused = {}
+    Scroll.focusColumn(byID[1], 3)
+    assert(focused[1] == 4, "focusColumn(3) jumps to column 3")
+    Util.focusHistory = { 4, 1 }
+    Scroll.moveColumnToIndex(byID[4], 1)
+    assert(shape(S.trees.ws1) == "4,1+2,3", "moveColumnToIndex(1) moves column to index 1, got " .. shape(S.trees.ws1))
+end
+
 -- Screen-edge trigger zones for full-screen / full-width scrolling columns.
 do
     local fresh = {}
@@ -675,14 +946,15 @@ do
     assert(#Scroll.edgeZones() == 0, "peek shows neighbours directly, so no edge zones")
     S.cfg.scrolling.peek = nil
 
-    -- Filled window (toggleFill) exposes edges even if column width < 1, and clears fill on edge focus.
+    -- A full-screen window exposes both edges whatever its column's width, and stays full screen when left.
     leaves()[1].fullWidth, leaves()[2].columnWidth, leaves()[3].columnWidth = nil, nil, nil
     focus(2)
-    S.maximized.ws1, S.filled.ws1 = 2, true
+    Scroll.toggleFullScreen(byID[2])
+    arrange()
     zones = Scroll.edgeZones()
-    assert(#zones == 2, "filled window exposes both edges")
-    assert(Scroll.focusEdge("ws1", "right") == true and focused[#focused] == 3, "focusEdge exits fill to col 3")
-    assert(S.maximized.ws1 == nil and S.filled.ws1 == nil, "focusEdge clears maximized/filled state")
+    assert(#zones == 2, "full-screen window exposes both edges")
+    assert(Scroll.focusEdge("ws1", "right") == true and focused[#focused] == 3, "focusEdge goes to col 3")
+    assert(leaves()[2].fullScreen == true, "col 2 stays full screen after focusEdge")
 
     Util.warpToWindow = prevWarp
 end
@@ -706,39 +978,35 @@ do
         "source column stays half-visible on left while expelled column fills right")
 end
 
--- Per-window fullscreen (`leaf.filled`) survives opening a new window and
--- scrolling away/back without pulling the fullscreen window out of fullscreen.
+-- Sizing a full-screen column takes it out of full screen.
 do
-    S.trees.ws1 = Scroll.build({ { L(1) } })
-    leaves()[1].filled = true
-    S.maximized.ws1, S.filled.ws1 = 1, true
+    S.trees.ws1 = Scroll.build({ { L(1) }, { L(2) } })
     focus(1)
+    Scroll.toggleFullScreen(byID[1])
     arrange()
-    assert(S.maximized.ws1 == 1 and S.filled.ws1 == true, "window 1 starts filled")
-    assert(not Scroll.isAway(1), "filled window 1 is visible")
-
-    -- Open a new window 2 beside fullscreen window 1 and focus it.
-    S.trees.ws1 = Scroll.insert(S.trees.ws1, 1, 2, "right")
-    focus(2)
+    Scroll.cycleWidth(byID[1])
     arrange()
-    assert(leaves()[1].filled == true, "window 1 keeps leaf.filled when window 2 opens")
-    assert(S.maximized.ws1 == nil and S.filled.ws1 == nil, "workspace fill clears while non-filled window 2 is focused")
-    -- Minimal scroll (1 half-column over, not 2): window 1 hangs on the left
-    -- beside window 2 on the right, rather than jumping to an empty half-screen.
-    assert(not Scroll.isAway(1) and rectOf(1) and rectOf(1).x == 10 - 495,
-        "filled window 1 hangs on left beside new window 2 (1 step scroll)")
-    assert(not Scroll.isAway(2) and rectOf(2) and rectOf(2).x == 10 + 990 - 495,
-        "new window 2 sits on right half beside window 1")
+    assert(not leaves()[1].fullScreen and not Scroll.isFilling(1), "cycling the width leaves full screen")
+end
 
-    -- Returning focus to window 1 restores fullscreen immediately.
-    Scroll.focus(byID[2], "left")
+-- Viewport offset persistence across live reload (stop + re-require).
+do
+    local store = {}
+    hs.settings = {
+        get = function(k) return store[k] end,
+        set = function(k, v) store[k] = v end,
+    }
+    package.loaded["hyprspoon.tree"].bootTime = 123456
+    S.trees.ws1 = Scroll.build({ { L(1) }, { L(2) }, { L(3) }, { L(4) } })
     focus(1)
-    arrange()
-    assert(leaves()[1].filled == true, "window 1 still has leaf.filled")
-    assert(S.maximized.ws1 == 1 and S.filled.ws1 == true, "returning to window 1 restores fullscreen")
-    assert(not Scroll.isAway(1) and Scroll.isAway(2), "filled window 1 shows while window 2 parks away")
-
-    S.maximized.ws1, S.filled.ws1 = nil, nil
+    focus(4)
+    assert(Scroll.viewOffset("ws1") == 990, "scrolled to 990 before reload")
+    Scroll.stop()
+    package.loaded["hyprspoon.scroll"] = nil
+    Scroll = require("hyprspoon.scroll")
+    assert(Scroll.viewOffset("ws1") == 990, "viewOffset restored across live reload")
+    hs.settings = nil
+    package.loaded["hyprspoon.tree"].bootTime = nil
 end
 
 print("Scroll tests passed")

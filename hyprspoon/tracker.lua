@@ -125,7 +125,7 @@ local function attachWatcher(entry, app)
 end
 
 -- Releases a PID once hs.window.filter resumes reporting it or the app exits.
-function M.release(pid)
+local function release(pid)
     local entry = pid and adopted[pid]
     if not entry then return end
     stopEntry(entry)
@@ -173,7 +173,7 @@ function M.seenInFilter(win)
     local id = win and win:id()
     local pid = (id and Util.pidByID and Util.pidByID[id]) or (win and win.pid and win:pid())
     if pid and adopted[pid] then
-        M.release(pid)
+        release(pid)
     end
 end
 
@@ -211,7 +211,7 @@ function M.reconcile(onlyPid)
                 end
             end
             if not app and next(entry.windows) == nil then
-                M.release(pid)
+                release(pid)
             end
         end
     end
@@ -250,7 +250,7 @@ function M.start(cb)
                     Util.unretainWindow(id)
                     emit("destroyed", win, appName or entry.appName, "windowDestroyed")
                 end
-                M.release(pid)
+                release(pid)
             elseif event == AW.hidden then
                 for id, win in pairs(entry.windows) do
                     Util.unretainWindow(id)

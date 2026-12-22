@@ -100,7 +100,7 @@ function M.suspend(on)
 end
 
 -- No window has focus: every ring goes inactive.
-function M.hide()
+local function hide()
     if native then native.focus(nil, fade(), barFade()) end
     local Slide = package.loaded["hyprspoon.slide"]
     if Slide and Slide.restyleRings then
@@ -155,7 +155,7 @@ function M.forget(id)
         barred[id] = nil
         if native and native.bar then native.bar(id, nil) end
     end
-    if native and native.active() == id then M.hide() end
+    if native and native.active() == id then hide() end
     M.sync()
 end
 
@@ -166,7 +166,7 @@ local unfocusCheck = hs.timer.delayed.new(0.05, function()
     local id = native and native.active()
     if not id then return end
     local win = Util.focusedWindow()
-    if not win or win:id() ~= id then M.hide() end
+    if not win or win:id() ~= id then hide() end
 end)
 
 -- Focus went to `win`, or we asked for it. A scrolled-away window is about
@@ -178,7 +178,7 @@ function M.focused(win)
     unfocusCheck:stop()
     local id = win and win:id()
     if not id or Spaces.isHidden(id) then
-        M.hide()
+        hide()
         return
     end
     native.focus(id, fade(), barFade())

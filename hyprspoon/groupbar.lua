@@ -30,7 +30,7 @@ end
 
 -- Points the strip extends past each side of the window: a number, or
 -- "border" for the border ring's width.
-function M.outset(cfg)
+local function outset(cfg)
     local v = cfg.outset
     if v == "border" then
         local b = S.cfg and S.cfg.border
@@ -48,7 +48,7 @@ function M.segments(info, cfg, titles)
     local count = #info.members
     if count == 0 then return out end
     -- Start and end `inset` points in, clear of the window's corners.
-    local total = rect.w + 2 * M.outset(cfg)
+    local total = rect.w + 2 * outset(cfg)
     local inset = math.min(tonumber(cfg.inset) or 0, total / 4)
     local span = total - 2 * inset
     for i, members in ipairs(info.members) do
@@ -104,7 +104,7 @@ local function spec(cfg, cells, height)
     return {
         titles = titles, shown = shown, above = height,
         overlap = cfg.tabs and math.max(0, tonumber(cfg.overlap) or 0) or 0,
-        outset = M.outset(cfg), inset = tonumber(cfg.inset) or 0, gap = tonumber(cfg.gap) or 0,
+        outset = outset(cfg), inset = tonumber(cfg.inset) or 0, gap = tonumber(cfg.gap) or 0,
         radius = tonumber(cfg.radius) or 0, drop = tonumber(cfg.drop) or 0,
         padding = tonumber(cfg.padding) or 0, offset = tonumber(cfg.offset) or 0,
         tabs = cfg.tabs and true or false, under = cfg.under and true or false, font = cfg.font or nil, size = tonumber(cfg.size) or 12,
@@ -347,7 +347,7 @@ function M.update(onlyLeaf)
                     nextTitles[i] = cell.label
                     if cell.shown then shownIdx = i end
                 end
-                local out = M.outset(cfg)
+                local out = outset(cfg)
                 local hit = { x = rect.x - out, y = rect.y, w = rect.w + 2 * out, h = hitH }
                 bar.hit = hit
                 -- Everything but the titles: a change there lays the bar out

@@ -837,7 +837,6 @@ local function buildNativeOpenSpec(m, animate)
                     wid = w.id,
                     frame = w.frame,
                     floating = w.floating,
-                    focused = w.focused,
                     app = w.app,
                     title = w.title,
                 }

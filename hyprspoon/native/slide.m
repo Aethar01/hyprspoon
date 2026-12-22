@@ -279,7 +279,7 @@ Thumb *slideThumbLookup(const char *monitor, uint32_t target) {
     return NULL;
 }
 
-void slideThumbForget(uint32_t target) {
+static void slideThumbForget(uint32_t target) {
     for (int i = 0; i < MAX_THUMBS; i++) {
         if (thumbs[i].wid == target) {
             if (thumbs[i].image) CGImageRelease(thumbs[i].image);
@@ -288,7 +288,7 @@ void slideThumbForget(uint32_t target) {
     }
 }
 
-void slideThumbForgetMonitor(const char *monitor) {
+static void slideThumbForgetMonitor(const char *monitor) {
     if (!monitor || !monitor[0]) return;
     for (int i = 0; i < MAX_THUMBS; i++) {
         if (thumbs[i].image && sameMonitor(thumbs[i].monitor, monitor)) {
@@ -298,7 +298,7 @@ void slideThumbForgetMonitor(const char *monitor) {
     }
 }
 
-void slideThumbClear(void) {
+static void slideThumbClear(void) {
     for (int i = 0; i < MAX_THUMBS; i++) {
         if (thumbs[i].image) CGImageRelease(thumbs[i].image);
         memset(&thumbs[i], 0, sizeof(thumbs[i]));
@@ -770,7 +770,7 @@ enum { REFRESH_OFF, REFRESH_ONCE, REFRESH_LIVE };
 static int retileRefresh = REFRESH_OFF;
 static double glideEnds = 0; // when its last glide settles (CFAbsoluteTime)
 static bool fadingOut = false; // the overlay fading to the windows beneath
-static NSString *boundsKey = nil, *sizeKey = nil, *opacityKey = nil, *scaleKey = nil;
+static NSString *sizeKey = nil, *opacityKey = nil, *scaleKey = nil;
 
 // An animation of `key` from `from` to `to` as `m` moves, its duration how
 // long that takes. `velocity`, in distances to go per second, starts a
@@ -1335,12 +1335,13 @@ static int refreshes = 0;
 static dispatch_source_t refresher = NULL;
 static dispatch_source_t popInTimer = NULL;
 static unsigned popGeneration = 0;
+static atomic_bool stopping = false;
 
 // Takes the retile down no sooner than `seconds` from now, capped by
 // MAX_RETILE_DURATION from `retileStarted` so a stalled capture/refresh can
 // never keep the overlay stuck on screen.
 static void endNoSooner(double seconds) {
-    if (fadingOut || !settled || slideIsStopping()) return;
+    if (fadingOut || !settled || atomic_load(&stopping)) return;
     double now = CFAbsoluteTimeGetCurrent();
     if (!isfinite(seconds) || seconds < 0) seconds = 0;
     double cap = (retileStarted > 0 ? retileStarted : now) + MAX_RETILE_DURATION;
@@ -1751,7 +1752,6 @@ static int captureCid = 0;
 static dispatch_source_t captureDrain = NULL;
 static mach_port_t captureDrainPort = MACH_PORT_NULL;
 static bool capturing = false; // belongs to `queue`
-static atomic_bool stopping = false;
 
 static void drainCaptureEvents(void *unused) {
     (void)unused;
@@ -3154,7 +3154,7 @@ static int l_onReady(lua_State *L) {
 // moves mid-retile (e.g. a new window taking focus right after windowCreated
 // started its retile).
 static int l_restyle(lua_State *L) {
-    if (!queue || slideIsStopping()) return 0;
+    if (!queue || atomic_load(&stopping)) return 0;
     uint32_t activeWid = lua_isnoneornil(L, 1) ? 0 : (uint32_t)luaL_checkinteger(L, 1);
     typedef struct { CGFloat v[4]; } Color4;
     Color4 act = { { 0, 0, 0, 0 } }, inact = { { 0, 0, 0, 0 } };
@@ -3239,7 +3239,6 @@ static int l_stop(lua_State *L) {
 // ---------------------------------------------------------------------------
 
 dispatch_queue_t slideQueue(void) { return queue; }
-bool slideIsStopping(void) { return atomic_load(&stopping); }
 bool slideValidRect(CGRect r) { return validRect(r); }
 Motion slideDefaultMotion(void) { return defaultMotion; }
 void slideBeginChanges(void) { beginChanges(); }
@@ -3449,7 +3448,6 @@ int luaopen_hyprspoon_native_slide(lua_State *L) {
     if (!positionKey) {
         positionKey = [[NSString alloc] initWithUTF8String:"position"];
         slideKey = [[NSString alloc] initWithUTF8String:"slide"];
-        boundsKey = [[NSString alloc] initWithUTF8String:"bounds"];
         sizeKey = [[NSString alloc] initWithUTF8String:"bounds.size"];
         opacityKey = [[NSString alloc] initWithUTF8String:"opacity"];
         scaleKey = [[NSString alloc] initWithUTF8String:"transform.scale"];

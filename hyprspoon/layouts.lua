@@ -21,11 +21,11 @@ local S = require("hyprspoon.state")
 local function spaces() return require("hyprspoon.spaces") end
 
 M.names = { "bsp", "scrolling", "master", "monocle" }
-M.aliases = { dwindle = "bsp", scroll = "scrolling", stack = "master", full = "monocle" }
+local aliases = { dwindle = "bsp", scroll = "scrolling", stack = "master", full = "monocle" }
 
 -- The registered name `name` stands for, or nil.
 function M.known(name)
-    name = M.aliases[name] or name
+    name = aliases[name] or name
     for _, n in ipairs(M.names) do
         if n == name then return name end
     end

@@ -411,6 +411,93 @@ do
     S.cfg.namedWorkspaces = {}
 end
 
+-- Scrolling away windows: hybrid hide must force-park them instead of calling
+-- app:hide() (which clamps corner-parked windows to (30,30) on unhide), and
+-- unpark must not move an away window into the center of the screen while
+-- notifying Scroll so the next arrange re-parks it.
+do
+    local awayIDs = { [81] = true }
+    local hangingIDs = { [82] = true }
+    local unparkedMarks, shownKeys = {}, {}
+    local prevScroll = package.loaded["hyprspoon.scroll"]
+    package.loaded["hyprspoon.scroll"] = {
+        isAway = function(id) return awayIDs[id] == true end,
+        isHanging = function(id) return hangingIDs[id] == true end,
+        markUnparked = function(id) unparkedMarks[id] = true end,
+        onWorkspaceShow = function(key) shownKeys[key] = true end,
+    }
+    local hiddenPIDs = {}
+    local prevApp = hs.application
+    hs.application = {
+        applicationForPID = function(pid)
+            return {
+                hide = function() hiddenPIDs[pid] = true end,
+                unhide = function() hiddenPIDs[pid] = nil end,
+            }
+        end,
+    }
+    local prevHideStrategy = S.cfg.hideStrategy
+    local prevTiling = S.tilingEnabled
+    local prevSetFrame = Util.setFrame
+    local prevPidByID = Util.pidByID
+    Util.pidByID = {}
+    Util.setFrame = function(w, f) parkedAt[w:id()] = f end
+    S.tilingEnabled = true
+    S.cfg.hideStrategy = "hybrid"
+
+    local w80, w81, w82 = win(80), win(81), win(82)
+    w80.pid = function() return 8000 end
+    w81.pid = function() return 8001 end
+    w82.pid = function() return 8002 end
+    Util.managedWindows = function() return { w80, w81, w82 } end
+    Spaces.gotoWorkspace(1)
+    Spaces.claim(w80, "LAPTOP")
+    Spaces.claim(w81, "LAPTOP")
+    Spaces.claim(w82, "LAPTOP")
+
+    -- Switching away: w80 (visible) can hybrid-hide, w81 (Scroll.isAway) and
+    -- w82 (Scroll.isHanging) must corner-park.
+    Spaces.gotoWorkspace(2)
+    assert(hiddenPIDs[8000] == true, "visible window's app can hybrid-hide")
+    assert(not hiddenPIDs[8001], "scroll-away window must not be app-hidden")
+    assert(not hiddenPIDs[8002], "hanging scroll window must not be app-hidden")
+    assert(parkedAt[81] ~= nil and parkedAt[82] ~= nil, "off-edge scroll windows corner-parked instead")
+
+    -- Switching back: unpark skips moving w81 to center, marks it unparked, and
+    -- switchTo calls Scroll.onWorkspaceShow("ws1").
+    parkedAt[81] = nil
+    S.applied[80] = "0,0,1000,800"
+    Util.focusHistory = { 80, 81 }
+    Util.managedWindows = function() return { w81 } end -- w80 still unhiding asynchronously!
+    local focusedIDs = {}
+    local prevFocus = Focus.focus
+    Focus.focus = function(w) focusedIDs[#focusedIDs + 1] = w:id() end
+    Spaces.gotoWorkspace(1)
+    assert(unparkedMarks[81] == true, "unpark notifies Scroll.markUnparked")
+    assert(shownKeys["ws1"] == true, "switchTo notifies Scroll.onWorkspaceShow")
+    assert(parkedAt[81] == nil, "unpark does not move scroll-away window onto screen")
+    assert(S.applied[80] == nil, "unhide clears cached S.applied so clamped frames are re-applied")
+    assert(Spaces.isUnhiding(80) == true and not Spaces.isUnhiding(81), "isUnhiding reports async unhiding window")
+    assert(#focusedIDs == 0, "focusWorkspace defers focus while preferred focusHistory window is unhiding")
+
+    -- Once w80 finishes unhiding, consumeUnhiding focuses w80.
+    Util.managedWindows = function() return { w80, w81 } end
+    assert(Spaces.consumeUnhiding(w80) == true, "consumeUnhiding recognizes w80")
+    assert(focusedIDs[#focusedIDs] == 80, "deferred focus lands on w80 once visible")
+
+    Focus.focus = prevFocus
+    Spaces.forget(80)
+    Spaces.forget(81)
+    Spaces.forget(82)
+    Util.managedWindows = function() return {} end
+    Util.setFrame = prevSetFrame
+    Util.pidByID = prevPidByID
+    S.tilingEnabled = prevTiling
+    S.cfg.hideStrategy = prevHideStrategy
+    hs.application = prevApp
+    package.loaded["hyprspoon.scroll"] = prevScroll
+end
+
 -- Pins are saved with the rest, and come back on reload.
 Spaces.stop()
 package.loaded["hyprspoon.spaces"] = nil

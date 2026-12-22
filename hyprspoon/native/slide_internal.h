@@ -60,7 +60,6 @@ typedef struct {
 
 // Shared queue and state accessors (owned by slide.m).
 dispatch_queue_t slideQueue(void);
-bool slideIsStopping(void);
 bool slideCanCapture(void);
 bool slideValidRect(CGRect r);
 Motion slideDefaultMotion(void);
@@ -86,9 +85,6 @@ CGFloat slideCornerRadius(uint32_t target, CGFloat fallback);
 // Thumbnail cache (called on slideQueue()).
 void slideThumbStore(const char *monitor, uint32_t target, CGImageRef image, CGRect area, CGRect src);
 Thumb *slideThumbLookup(const char *monitor, uint32_t target);
-void slideThumbForget(uint32_t target);
-void slideThumbForgetMonitor(const char *monitor);
-void slideThumbClear(void);
 void slidePictureStore(const char *monitor, int key, CGImageRef image, CGRect bounds, CGRect display,
                        const uint32_t *wids, const CGRect *winRects, int winCount);
 

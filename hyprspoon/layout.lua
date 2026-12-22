@@ -385,13 +385,20 @@ local function reconcileTree(key, windows)
         end
     end
 
-    -- Windows whose app is still mid-unhide after a hybrid workspace switch
-    -- keep their place in the tree rather than being pruned and re-inserted.
-    if Spaces.isUnhiding then
-        for _, leaf in ipairs(Tree.leaves(previous)) do
-            local id = leaf.windowID
-            if not valid[id] and Spaces.isUnhiding(id) then
-                waiting[id] = true
+    -- Windows whose app was just unhidden by hybrid workspace hiding reappear
+    -- asynchronously (~50-100ms): keep their leaves in the tree (preserving
+    -- column order, widths, and fullscreen state) until they arrive or expire.
+    for _, leaf in ipairs(Tree.leaves(previous)) do
+        local id = leaf.windowID
+        if not valid[id] and not waiting[id] and not away(id) and not S.autoFloat[id]
+           and Spaces.isUnhiding and Spaces.isUnhiding(id) then
+            waiting[id] = true
+            signatures[key] = nil
+            if not waitTimer then
+                waitTimer = hs.timer.doAfter(0.65, function()
+                    waitTimer = nil
+                    M.tileNow(true)
+                end)
             end
         end
     end
@@ -1151,8 +1158,22 @@ end
 -- the pass over; false to apply it as usual.
 local function captureRetile(key, screen, byID, animates, makePlan, apply)
     local before = captureTiled[key]
-    captureTiled[key] = {}
-    for id in pairs(byID) do captureTiled[key][id] = true end
+    local nextTiled = {}
+    for id in pairs(byID) do nextTiled[id] = true end
+    -- Preserve already-tiled IDs still kept in this workspace's tree (e.g.
+    -- waiting on async hybrid unhide or set handoff) or remembered in slots
+    -- while off-Space, so they don't replay the pop-in animation on return.
+    if before and S.trees[key] then
+        for id in pairs(Tree.collectIDs(S.trees[key])) do
+            if before[id] then nextTiled[id] = true end
+        end
+    end
+    if before and S.slots then
+        for id, s in pairs(S.slots) do
+            if s.key == key and before[id] then nextTiled[id] = true end
+        end
+    end
+    captureTiled[key] = nextTiled
     -- Any pass supersedes the ones still waiting for their pictures.
     local serial = (retileSerial[key] or 0) + 1
     retileSerial[key] = serial
@@ -1189,7 +1210,9 @@ local function captureRetile(key, screen, byID, animates, makePlan, apply)
                 if overlapsRect(f, sf) then
                     -- After a reload nothing counts as new; a brand-new window
                     -- (`snapNew[id]`) still pops in cleanly even on an empty workspace.
-                    local new = (before ~= nil and not before[p.id]) or snapNew[p.id] == true
+                    -- A window completing a hybrid workspace-switch unhide is never new.
+                    local unhiding = Spaces.isUnhiding and Spaces.isUnhiding(p.id)
+                    local new = not unhiding and ((before ~= nil and not before[p.id]) or snapNew[p.id] == true)
                     if new or not framesMatch(f, to) then moved = true end
                     tiles[#tiles + 1] = {
                         wid = p.id,
@@ -1750,29 +1773,10 @@ end
 -- Asking for the other kind switches to it.
 local function toggleMaximized(win, fill)
     local id = win:id()
-    local _, leaf, key = locate(win)
+    local _, _, key = locate(win)
     if not key then return false end
     fill = fill or nil
-    if Scroll.enabled(key) and leaf then
-        if fill then
-            local on = not leaf.filled
-            leaf.filled = on or nil
-            if on then
-                S.maximized[key], S.filled[key] = id, true
-            elseif S.maximized[key] == id then
-                S.maximized[key], S.filled[key] = nil, nil
-            end
-        elseif leaf.filled then
-            -- Exiting fill via toggleMaximize(false).
-            leaf.filled = nil
-            if S.maximized[key] == id then S.maximized[key], S.filled[key] = nil, nil end
-        elseif S.maximized[key] == id and S.filled[key] == fill then
-            S.maximized[key], S.filled[key] = nil, nil
-        else
-            S.maximized[key], S.filled[key] = id, fill
-        end
-        Tree.saveTrees()
-    elseif S.maximized[key] == id and S.filled[key] == fill then
+    if S.maximized[key] == id and S.filled[key] == fill then
         S.maximized[key], S.filled[key] = nil, nil
     else
         S.maximized[key], S.filled[key] = id, fill
@@ -1787,31 +1791,13 @@ end
 
 -- Focus went to `id`: another tile of a workspace with a maximized window
 -- puts that window back in its tile, so the focused one can be seen.
--- In scrolling workspaces, per-window fill (`leaf.filled`) persists on each
--- leaf as you scroll away and back; `S.maximized`/`S.filled` mirror whichever
--- focused leaf is currently filling the screen.
+-- Scrolling columns keep full screen per window instead (`leaf.fullScreen`,
+-- see hyprspoon/scroll.lua).
 local function focused(id)
-    if not S.tilingEnabled or not id or S.autoFloat[id] then
-        Scroll.reveal(id)
-        return
-    end
-    local _, leaf, key = Tree.findByID(id)
-    if key and Scroll.enabled(key) then
-        local wantMax = (leaf and leaf.filled) and id or nil
-        local wantFill = wantMax ~= nil and true or nil
-        local fillChanged = S.maximized[key] ~= wantMax or S.filled[key] ~= wantFill
-        if fillChanged then
-            S.maximized[key], S.filled[key] = wantMax, wantFill
-            Border.sync()
-        end
-        local retiled = Scroll.reveal(id)
-        if fillChanged and not retiled then
-            tileNow(false, Tree.keyUUID(key))
-        end
-        return
-    end
     Scroll.reveal(id)
-    if not key or next(S.maximized) == nil then return end
+    if not S.tilingEnabled or not id or next(S.maximized) == nil or S.autoFloat[id] then return end
+    local _, _, key = Tree.findByID(id)
+    if not key then return end
     local maxID = S.maximized[key]
     if not maxID or maxID == id then return end
     S.maximized[key], S.filled[key] = nil, nil

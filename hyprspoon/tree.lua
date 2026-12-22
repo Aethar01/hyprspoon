@@ -102,6 +102,14 @@ do
     local savedBoot = hs.settings.get(TREES_BOOT_KEY)
     if type(savedBoot) == "number" and math.abs(savedBoot - bootTime) < 120 then
         S.trees = hs.settings.get(TREES_KEY) or {}
+        -- Unreleased builds saved a scrolling window's full screen as `filled`.
+        local function migrate(node)
+            if type(node) ~= "table" then return end
+            if node.filled then node.fullScreen, node.filled = true, nil end
+            migrate(node.a)
+            migrate(node.b)
+        end
+        for _, tree in pairs(S.trees) do migrate(tree) end
         S.maximized = hs.settings.get(MAXIMIZED_KEY) or {}
         S.untiled = hs.settings.get(UNTILED_KEY) or {}
         S.filled = hs.settings.get(FILLED_KEY) or {}
@@ -133,7 +141,7 @@ local function stripLeaf(leaf)
     end
     return { windowID = leaf.windowID, pseudo = leaf.pseudo, members = copyList(leaf.members),
         kind = leaf.kind, tabs = tabs, columnWidth = leaf.columnWidth, fullWidth = leaf.fullWidth,
-        filled = leaf.filled or nil, windowHeight = leaf.windowHeight,
+        fullScreen = leaf.fullScreen, windowHeight = leaf.windowHeight,
         solo = leaf.solo and { width = leaf.solo.width, full = leaf.solo.full } or nil }
 end
 
@@ -829,9 +837,15 @@ end
 
 -- Whether a window is filling its whole display (no ring around it).
 local function filling(windowID)
-    if not S.tilingEnabled or next(S.filled) == nil or S.autoFloat[windowID] then return false end
-    local _, key = findLeafByID(windowID)
-    return key ~= nil and S.filled[key] == true and S.maximized[key] == windowID
+    if not S.tilingEnabled or S.autoFloat[windowID] then return false end
+    local leaf, key = findLeafByID(windowID)
+    if not key then return false end
+    if S.filled and S.filled[key] == true and S.maximized[key] == windowID then return true end
+    if leaf and leaf.fullScreen and leaf.windowID == windowID then
+        local Scroll = package.loaded["hyprspoon.scroll"]
+        if Scroll and Scroll.isFilling then return Scroll.isFilling(windowID) end
+    end
+    return false
 end
 
 -- ---------------------------------------------------------------------------

@@ -96,7 +96,7 @@ local Border = require("hyprspoon.border")
 local Slide = require("hyprspoon.slide")
 local Overview = require("hyprspoon.overview")
 local Hooks = require("hyprspoon.hooks")
-local Group = require("hyprspoon.group")
+require("hyprspoon.group")
 local Groupbar = require("hyprspoon.groupbar")
 local Scroll = require("hyprspoon.scroll")
 local Tracker = require("hyprspoon.tracker")
@@ -110,7 +110,7 @@ local StandIn = require("hyprspoon.standin")
 -- handed straight to hs.hotkey.bind; start and stop are Spoon methods.
 local M = {
     name = "hyprspoon",
-    version = "0.6.2",
+    version = "0.7.0",
     author = "Aethar",
     homepage = "https://github.com/Aethar01/hyprspoon",
     license = "MIT - https://opensource.org/licenses/MIT",
@@ -176,6 +176,9 @@ local M = {
     expandColumn = Actions.expandColumn,
     focusColumnEnd = Actions.focusColumnEnd,
     moveColumnToEnd = Actions.moveColumnToEnd,
+    focusColumn = Actions.focusColumn,
+    moveColumnToIndex = Actions.moveColumnToIndex,
+    resetWindowHeight = Actions.resetWindowHeight,
     toggleFullScreen = Actions.toggleFullScreen,
     toggleMaximize = Actions.toggleMaximize,
     toggleFill = Actions.toggleFill,
@@ -218,7 +221,8 @@ local function hotkeyActions()
         "toggleWorkspaceTiling", "toggleFloat", "togglePin", "focusFloat", "toggleSplit", "balance",
         "rotate", "mirror", "cycleLayout", "toggleOverview", "toggleSwitcher", "gotoPreviousWorkspace", "togglePseudo",
         "toggleGroup", "groupNext", "groupPrev", "moveOutOfGroup", "consumeIntoColumn",
-        "expelFromColumn", "centerColumn", "centerVisibleColumns", "expandColumn" }) do
+        "expelFromColumn", "centerColumn", "centerVisibleColumns", "expandColumn",
+        "resetWindowHeight" }) do
         actions[name] = M[name]
     end
     -- Scrolling columns (`scrolling`); nothing elsewhere.
@@ -232,6 +236,10 @@ local function hotkeyActions()
     actions.focusColumnLast = function() M.focusColumnEnd(true) end
     actions.moveColumnToFirst = function() M.moveColumnToEnd(false) end
     actions.moveColumnToLast = function() M.moveColumnToEnd(true) end
+    for i = 1, 9 do
+        actions["focusColumn" .. i] = function() M.focusColumn(i) end
+        actions["moveColumnToIndex" .. i] = function() M.moveColumnToIndex(i) end
+    end
     for suffix, dir in pairs(DIRECTIONS) do
         actions["focus" .. suffix] = function() M.focus(dir) end
         actions["swap" .. suffix] = function() M.swap(dir) end
@@ -731,6 +739,10 @@ function M:start(opts)
             if now > S.settleUntil then Spaces.place(win, true) end
             return
         end
+        if id and Scroll.isAway(id) then
+            if now > S.settleUntil and Scroll.repark then Scroll.repark(win) end
+            return
+        end
         -- Our own layout moves echo back here; only other moves (e.g. to
         -- another display) can change which screen a window is on.
         local settled = now > S.settleUntil
@@ -980,15 +992,20 @@ function M:start(opts)
         -- A hybrid-hidden app completing its async app:unhide() during a
         -- workspace switch: snap-tile immediately beneath the slide overlay
         -- without waiting for BSP_RETILE_DELAY or starting a second Slide.retile.
-        if not inFilter and win and event == hs.window.filter.windowVisible
-           and Spaces.consumeUnhiding and Spaces.consumeUnhiding(win) then
+        if not inFilter and win
+           and (event == hs.window.filter.windowVisible or event == hs.window.filter.windowAllowed)
+           and Spaces.consumeUnhiding then
             local prev = S.instantLayout
             S.instantLayout = true
-            Layout.tileNow(true)
+            local consumed = Spaces.consumeUnhiding(win)
+            if consumed then
+                Layout.tileNow(true)
+                S.instantLayout = prev
+                Layout.scheduleRecheck()
+                if S.overviewOpen and Overview.refresh then Overview.refresh() end
+                return
+            end
             S.instantLayout = prev
-            Layout.scheduleRecheck()
-            if S.overviewOpen and Overview.refresh then Overview.refresh() end
-            return
         end
         if created and id and not S.applied[id] and Layout.markNewWindow then
             Layout.markNewWindow(id)

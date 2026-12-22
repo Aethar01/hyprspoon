@@ -96,7 +96,7 @@ runIsolated(function()
     Border.focused(win99)
     assert(activeID == nil, "focusing a workspace-hidden window still hides the border")
     assert(#restyleCalls == 2 and restyleCalls[2].id == nil,
-        "Border.hide should clear active ring accent on captureRetile overlay")
+        "losing focus should clear active ring accent on captureRetile overlay")
 end)
 
 -- 2. Ffm screen-edge focus triggers Scroll.focusEdge, latches until pointer leaves,
@@ -338,7 +338,7 @@ runIsolated(function()
     package.loaded["hyprspoon.hooks"] = { fire = noop }
     package.loaded["hyprspoon.scroll"] = {
         isAway = function() return false end,
-        onUnhide = function(id) scrollUnhid[id] = true end,
+        markUnparked = function(id) scrollUnhid[id] = true end,
     }
 
     local Spaces = require("hyprspoon.spaces")
@@ -355,7 +355,7 @@ runIsolated(function()
     Spaces.gotoWorkspace(1)
     assert(Spaces.isUnhiding(1) == true and Spaces.isUnhiding(2) == true, "both ws1 windows are unhiding")
     assert(noteUnhiddenCalls[10] == 1 and noteUnhiddenCalls[20] == 1, "Discover.noteUnhidden called for unhidden PIDs")
-    assert(scrollUnhid[1] and scrollUnhid[2], "Scroll.onUnhide notified for unhiding windows")
+    assert(scrollUnhid[1] and scrollUnhid[2], "Scroll.markUnparked notified for unhiding windows")
 
     -- App 10 finishes unhiding first: win1 clears unhiding while win2 stays protected by isUnhiding.
     hiddenState[10] = false
