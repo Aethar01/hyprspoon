@@ -465,6 +465,12 @@ S.defaults = {
         --                 the last, so they show the apps' latest frames;
         --                 true: once each has its new size, faded in;
         --                 false: never
+        --   cover = false  true: a new window is covered as it arrives
+        --                 (about 10ms, not 50), by pictures of the tiles
+        --                 taken beforehand: as a retile ends, as focus moves
+        --                 and as Cmd, Option or Ctrl goes down. One up to 5
+        --                 seconds old is used, and shows for about 50ms
+        --                 before a new one takes its place
         -- A prototype (#19); needs hyprspoon.native.slide and Screen
         -- Recording.
         captureRetile = false,

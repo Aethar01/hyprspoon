@@ -20,6 +20,8 @@ Rebuild the native modules (`make -C hyprspoon/native`) after updating.
 - An error in one place no longer stops the rest: stopping, quitting and
   window events go on, windows are always brought back on quitting, and the
   first error is shown on screen.
+- `experimental.captureRetile.cover` (off by default) covers a new window about
+  10ms after it opens, with pictures of the tiles taken beforehand.
 - Fixed: new windows showing for a moment where their app opened them, most of
   all in apps that open one over the last before cascading it (Ghostty).
 - Clicking a tile under a floating window can't be held up by a busy

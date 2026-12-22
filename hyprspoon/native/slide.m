@@ -1958,6 +1958,102 @@ static Shot *beneathPicture(const uint32_t *ids, int count) {
     return &beneath;
 }
 
+// Warm pictures (captureRetile.cover): one capture of the tiles on each
+// display, taken before it's needed, so a new window can be covered without
+// waiting for one. Used only while every window asked for is still where it was
+// captured, and for WARM_MAX_AGE seconds: past that it shows too old a frame.
+// They belong to `queue`.
+#define MAX_WARM 4
+#define WARM_MAX_AGE 5.0
+// How long a cover waits for the retile that carries it on.
+#define COVER_FOR 0.2
+typedef struct {
+    char monitor[MONITOR_ID_MAX];
+    CGImageRef image;
+    CGRect area;
+    int count;
+    uint32_t wids[MAX_TILES];
+    CGRect rects[MAX_TILES];
+    double taken;
+} Warm;
+static Warm warm[MAX_WARM];
+static bool warming = false;
+
+static void dropWarm(Warm *w) {
+    if (w->image) CGImageRelease(w->image);
+    memset(w, 0, sizeof(*w));
+}
+
+static void dropAllWarm(void) {
+    for (int i = 0; i < MAX_WARM; i++) dropWarm(&warm[i]);
+}
+
+static Warm *warmFor(const char *monitor) {
+    for (int i = 0; i < MAX_WARM; i++) {
+        if (warm[i].image && sameMonitor(warm[i].monitor, monitor)) return &warm[i];
+    }
+    return NULL;
+}
+
+// Captures `count` windows of `wids` on `monitor`, off the queue, in place of
+// the picture it had. Not under an overlay (Lua asks again once it's down), nor
+// with another on its way.
+static void takeWarm(const char *monitor, const uint32_t *wids, int count) {
+    if (atomic_load(&stopping) || warming || anyOverlayShown() || count <= 0) return;
+    Warm *next = calloc(1, sizeof(Warm));
+    if (!next) return;
+    copyMonitor(next->monitor, monitor);
+    next->count = count;
+    memcpy(next->wids, wids, sizeof(uint32_t) * count);
+    warming = true;
+    dispatch_async(captureQueue, ^{
+        uint32_t asked[MAX_TILES];
+        int n = next->count;
+        memcpy(asked, next->wids, sizeof(uint32_t) * n);
+        next->count = 0;
+        next->area = CGRectNull;
+        double at = CFAbsoluteTimeGetCurrent();
+        next->image = atomic_load(&stopping) ? NULL
+            : captureUnclipped(captureCid, asked, n, &next->area, &next->count, next->wids, next->rects, MAX_TILES);
+        next->taken = at;
+        dispatch_async(queue, ^{
+            warming = false;
+            if (!next->image || atomic_load(&stopping)) {
+                dropWarm(next);
+            } else {
+                Warm *slot = warmFor(next->monitor);
+                for (int i = 0; i < MAX_WARM && !slot; i++) {
+                    if (!warm[i].image) slot = &warm[i];
+                }
+                if (!slot) slot = &warm[0];
+                dropWarm(slot);
+                *slot = *next; // the image goes with it
+            }
+            free(next);
+        });
+    });
+}
+
+// The warm picture of `monitor` as captureUnclipped would return a capture of
+// `wids` (retained), or NULL if it can't stand in for one.
+static CGImageRef warmCapture(const char *monitor, const uint32_t *wids, int count, CGRect *area,
+                              int *outCount, uint32_t *outWids, CGRect *outRects) {
+    Warm *w = warmFor(monitor);
+    if (!w || CFAbsoluteTimeGetCurrent() - w->taken > WARM_MAX_AGE) return NULL;
+    for (int i = 0; i < count; i++) {
+        int k = 0;
+        while (k < w->count && w->wids[k] != wids[i]) k++;
+        CGRect now;
+        if (k == w->count || SLSGetWindowBounds(cid, wids[i], &now) != kCGErrorSuccess
+            || !arrived(now, w->rects[k])) return NULL;
+        outWids[i] = wids[i];
+        outRects[i] = w->rects[k];
+    }
+    *outCount = count;
+    *area = w->area;
+    return CGImageRetain(w->image);
+}
+
 // A box (and ring) for new tile `t`, placed at `to`, unseen until its
 // picture pops in.
 static void placeHidden(CALayer *box, CALayer *ring, CGRect to, CGFloat w) {
@@ -1987,16 +2083,24 @@ static CGRect drawnFrame(CALayer *layer) {
 // place, with the picture it has (no capture), so keys pressed in quick
 // succession merge into one motion. Only windows it hasn't got are
 // captured. False if there was nothing to show.
+//
+// With `cover`, the tiles go up where they are from their warm picture, over a
+// window that has just opened, for the retile that places it to carry on;
+// false, with nothing changed, if there's no such picture or anything else is
+// on show. One with a new tile uses the warm picture too if it has to.
 static bool retile(const char *monitor, CGRect frame, CGRect fullFrame, const char *wallpaperPath,
                    double scale, Tile *tiles, int count, Motion move, Motion fade, double hold,
-                   double pop, int refresh, const uint32_t *under, int underCount) {
+                   double pop, int refresh, const uint32_t *under, int underCount, bool cover) {
     if (count <= 0 || count > MAX_TILES || (!wid && !makeWindow())) return false;
     bool carry = shown && retileGeneration == generation && shownCount > 0
         && CGRectEqualToRect(frame, retileFrame) && sameMonitor(monitor, retileMonitor);
+    if (cover && anyOverlayShown()) return false;
     int was[MAX_TILES];
     uint32_t wids[MAX_TILES];
     int captured = 0;
+    bool quick = cover;
     for (int i = 0; i < count; i++) {
+        quick |= tiles[i].appear;
         was[i] = carry ? tileOf(tiles[i].wid) : -1;
         if (was[i] < 0 && !tiles[i].appear && !tiles[i].away) wids[captured++] = tiles[i].wid;
     }
@@ -2004,7 +2108,9 @@ static bool retile(const char *monitor, CGRect frame, CGRect fullFrame, const ch
     uint32_t capWids[MAX_TILES];
     CGRect capRects[MAX_TILES];
     int capCount = 0;
-    CGImageRef image = captured ? captureUnclipped(cid, wids, captured, &area, &capCount, capWids, capRects, MAX_TILES) : NULL;
+    CGImageRef image = captured && quick ? warmCapture(monitor, wids, captured, &area, &capCount, capWids, capRects) : NULL;
+    if (cover && !image) return false;
+    if (captured && !image) image = captureUnclipped(cid, wids, captured, &area, &capCount, capWids, capRects, MAX_TILES);
     if (captured && !image && !carry) return false;
     Shot *covered = !carry && underCount > 0 ? beneathPicture(under, underCount) : NULL;
 
@@ -2227,7 +2333,7 @@ static bool retile(const char *monitor, CGRect frame, CGRect fullFrame, const ch
     placeWindow(frame, scale);
     orderWindow(true);
     glideEnds = fmax(glideEnds, CFAbsoluteTimeGetCurrent() + took);
-    endNoSooner((refresh == REFRESH_ONCE ? fmax(took, REFRESH_AFTER + 0.1) : took) + hold);
+    endNoSooner(cover ? COVER_FOR : (refresh == REFRESH_ONCE ? fmax(took, REFRESH_AFTER + 0.1) : took) + hold);
     popGeneration = generation;
     dispatch_source_set_timer(popInTimer, DISPATCH_TIME_NOW, DISPATCH_TIME_FOREVER, 0);
     if (refresh != REFRESH_OFF) {
@@ -2922,7 +3028,7 @@ static int l_finish(lua_State *L) {
 }
 
 // retile{ frame = {x, y, w, h}, scale =, move = motion, fade = motion,
-//   hold =, popin =, mirror =, refresh =, wallpaperAge =, beneath =,
+//   hold =, popin =, mirror =, refresh =, wallpaperAge =, beneath =, cover =,
 //   tiles = { { wid =, from = {x, y, w, h}, to = {...}, appear =,
 //               ring = { color = {r, g, b, a}, width =, radius = } }, ... } }
 // glides the tiles' pictures from `from` to `to` (popping those that
@@ -2969,6 +3075,9 @@ static int l_retile(lua_State *L) {
     lua_getfield(L, 1, "refresh");
     int refresh = lua_type(L, -1) == LUA_TSTRING && strcmp(lua_tostring(L, -1), "live") == 0 ? REFRESH_LIVE
         : lua_toboolean(L, -1) ? REFRESH_ONCE : REFRESH_OFF;
+    lua_pop(L, 1);
+    lua_getfield(L, 1, "cover");
+    bool cover = lua_toboolean(L, -1);
     lua_pop(L, 1);
     double age = numberField(L, 1, "wallpaperAge", 0);
     atomic_store(&wallpaperMaxAge, isfinite(age) && age > 0 ? age : 0);
@@ -3035,7 +3144,7 @@ static int l_retile(lua_State *L) {
     dispatch_async(queue, ^{
         mirrorBand = band;
         bool up = retile([monCopy UTF8String], frame, fullFrame, [wallCopy UTF8String],
-            scale, list, count, move, fade, hold, pop, refresh, under, underCount);
+            scale, list, count, move, fade, hold, pop, refresh, under, underCount, cover);
         [monCopy release];
         [wallCopy release];
         free(list);
@@ -3043,6 +3152,26 @@ static int l_retile(lua_State *L) {
     });
     lua_pushinteger(L, token);
     return 1;
+}
+
+// warm(monitor, {wid, ...}): captures these tiles, off the main thread, for
+// covering the next new window on that display. warm() lets the pictures go.
+static int l_warm(lua_State *L) {
+    if (!queue || atomic_load(&stopping)) return 0;
+    if (lua_isnoneornil(L, 1)) {
+        dispatch_async(queue, ^{ dropAllWarm(); });
+        return 0;
+    }
+    NSString *monitor = [[NSString alloc] initWithUTF8String:luaL_checkstring(L, 1)];
+    luaL_checktype(L, 2, LUA_TTABLE);
+    uint32_t *wids = malloc(sizeof(uint32_t) * MAX_TILES);
+    int count = wids ? luaWindowIds(L, 2, wids, MAX_TILES) : 0;
+    dispatch_async(queue, ^{
+        takeWarm([monitor UTF8String], wids, count);
+        [monitor release];
+        free(wids);
+    });
+    return 0;
 }
 
 // bounds({wid, ...}): {[wid] = {x =, y =, w =, h =}} as WindowServer has
@@ -3233,6 +3362,7 @@ static int l_stop(lua_State *L) {
             clearLayers();
             orderWindow(false);
             dropBeneath();
+            dropAllWarm();
             for (int i = 0; i < MAX_SLIDE_SLOTS; i++) {
                 slideSlots[i].generation++;
                 if (slideSlots[i].settled) {
@@ -3392,6 +3522,7 @@ static void releaseAll(void) {
     dropPicture(&beneath);
     beneathCount = 0;
     dropAllKept();
+    dropAllWarm();
     slideThumbClear();
     overviewReleaseAll();
 }
@@ -3516,6 +3647,7 @@ int luaopen_hyprspoon_native_slide(lua_State *L) {
     }
     atomic_store(&stopping, false);
     capturing = false;
+    warming = false;
     readySource = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler_f(readySource, deliverReady);
     dispatch_resume(readySource);
@@ -3573,6 +3705,7 @@ int luaopen_hyprspoon_native_slide(lua_State *L) {
         { "track", l_track },
         { "finish", l_finish },
         { "retile", l_retile },
+        { "warm", l_warm },
         { "restyle", l_restyle },
         { "onReady", l_onReady },
         { "bounds", l_bounds },

@@ -25,6 +25,7 @@ package.loaded["hyprspoon.slide"] = M
 local S = require("hyprspoon.state")
 local Util = require("hyprspoon.util")
 local Anim = require("hyprspoon.anim")
+local Errors = require("hyprspoon.errors")
 
 -- The native module, loaded by M.start(); false if unavailable or off.
 local native = false
@@ -274,6 +275,8 @@ function M.bounds(ids)
     return mod and mod.bounds and mod.bounds(ids) or nil
 end
 
+local changeHooked = nil -- the module M.start() gave its onChange handler
+
 -- Retiles asked for, by token: called once their overlay is up (or not).
 local pending = {}
 local pendingTimers = {}
@@ -298,8 +301,9 @@ end
 -- Returns at once, true if asked for: the capture runs off the main
 -- thread, and `done(up)` is called once pictures cover the windows (`up`)
 -- or can't, for the windows to move then. A retile still on show is
--- carried on from where its tiles are drawn.
-function M.retile(screen, tiles, done)
+-- carried on from where its tiles are drawn. With `cover`, the tiles stay
+-- where they are, over a window that has just opened (see M.cover).
+function M.retile(screen, tiles, done, cover)
     local mod = native or Util.native("slide")
     if not mod or not mod.retile or not mod.onReady or not screen or not tiles or #tiles == 0 then return false end
     -- Over a scratchpad, the workspace it covers is the backdrop.
@@ -325,6 +329,7 @@ function M.retile(screen, tiles, done)
         wallpaperAge = S.cfg.slide and S.cfg.slide.wallpaperRefresh or 0,
         beneath = beneath,
         tiles = tiles,
+        cover = cover == true,
     })
     if not token then return false end
     pending[token] = done
@@ -335,6 +340,89 @@ function M.retile(screen, tiles, done)
         end)
     end
     return true
+end
+
+-- experimental.captureRetile.cover: a new window is covered as it arrives by
+-- pictures of the tiles taken beforehand, not once they've been captured.
+-- They're taken again as a retile or slide comes down, as focus moves and as a
+-- modifier goes down (the start of most ways to open a window), and let go
+-- once too old to use (WARM_MAX_AGE in native/slide.m).
+local WARM_AFTER = 0.25
+local WARM_AGAIN = 0.3
+local WARM_FOR = 6
+local warmTimer, coolTimer, modifierTap = nil, nil, nil
+local warmedAt = 0
+
+local function covers()
+    local opt = S.cfg.experimental and S.cfg.experimental.captureRetile
+    return type(opt) == "table" and opt.cover == true
+end
+
+local function warmModule()
+    if not covers() then return nil end
+    local mod = native or changeHooked or Util.native("slide")
+    return mod and mod.warm and mod or nil
+end
+
+-- Takes the tiles' pictures now, on every display or just `onlyUUID`.
+function M.warmNow(onlyUUID)
+    local mod = warmModule()
+    if not mod or S.overviewOpen or S.dragState then return end
+    if warmTimer then warmTimer:stop() end
+    local Layout = require("hyprspoon.layout")
+    for _, screen in ipairs(hs.screen.allScreens()) do
+        local uuid = screen:getUUID()
+        if uuid and (not onlyUUID or uuid == onlyUUID) then
+            local ids = {}
+            for i, t in ipairs(Layout.tilesOnShow(screen) or {}) do ids[i] = t.id end
+            if #ids > 0 then mod.warm(uuid, ids) end
+        end
+    end
+    warmedAt = hs.timer.secondsSinceEpoch()
+    if not coolTimer then
+        coolTimer = hs.timer.delayed.new(WARM_FOR, function()
+            local m = native or changeHooked
+            if m and m.warm then m.warm() end
+        end)
+    end
+    coolTimer:start()
+end
+
+-- Takes them once things have been still for a moment.
+function M.warmSoon()
+    if not warmModule() then return end
+    if not warmTimer then warmTimer = hs.timer.delayed.new(WARM_AFTER, function() M.warmNow() end) end
+    warmTimer:start()
+end
+
+-- Covers a window that has just opened on `screen`: `tiles` as for M.retile,
+-- each staying put. It comes down by itself if no retile follows.
+function M.cover(screen, tiles)
+    if not warmModule() then return false end
+    return M.retile(screen, tiles, function() end, true)
+end
+
+local function startWarm()
+    if not warmModule() or not hs.eventtap then return end
+    local held = false
+    modifierTap = hs.eventtap.new({ hs.eventtap.event.types.flagsChanged }, Errors.guard("a modifier key", function(e)
+        local flags = e:getFlags()
+        local down = flags.cmd or flags.alt or flags.ctrl or false
+        if down and not held and hs.timer.secondsSinceEpoch() - warmedAt > WARM_AGAIN then
+            -- Off the tap: the key mustn't wait for it.
+            Errors.after(0, "taking the tiles' pictures", function() M.warmNow(require("hyprspoon.layout").focusedUUID()) end)
+        end
+        held = down
+        return false
+    end)):start()
+    M.warmSoon()
+end
+
+local function stopWarm()
+    if modifierTap then modifierTap:stop() modifierTap = nil end
+    if warmTimer then warmTimer:stop() warmTimer = nil end
+    if coolTimer then coolTimer:stop() coolTimer = nil end
+    warmedAt = 0
 end
 
 -- How a dragged window looks (mouse.dragEffect): { scale =, opacity =,
@@ -477,8 +565,6 @@ function M.reset()
     end
 end
 
-local changeHooked = nil
-
 function M.start()
     local wantSlide = S.cfg.slide and true or false
     local wantRetile = S.cfg.experimental and S.cfg.experimental.captureRetile and true or false
@@ -510,9 +596,11 @@ function M.start()
             require("hyprspoon.groupbar").suspend("slide", on)
             local StandIn = package.loaded["hyprspoon.standin"]
             if StandIn and StandIn.suspend then StandIn.suspend("slide", on) end
+            if not on then M.warmSoon() end
         end)
         changeHooked = mod
     end
+    if wantRetile then startWarm() end
     if not wantSlide then return end
     native = mod
     M.reset()
@@ -520,6 +608,7 @@ end
 
 function M.stop()
     M.cancelHome()
+    stopWarm()
     if wallpaperTimer then wallpaperTimer:stop() wallpaperTimer = nil end
     for _, t in pairs(pendingTimers) do t:stop() end
     pendingTimers = {}

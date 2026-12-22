@@ -595,6 +595,13 @@ local function framesMatch(a, b)
         and math.abs(a.w - b.w) <= 1 and math.abs(a.h - b.h) <= 1
 end
 
+-- Where window `win` (`id`) is: WindowServer's word, else its app's.
+local function boundsOf(win, id)
+    local frames = Util.native and Util.native("frames")
+    local wsBounds = frames and frames.bounds and frames.bounds({ id })
+    return (wsBounds and wsBounds[id]) or win:frame()
+end
+
 local function bundleOf(win)
     local app = win and win.application and win:application()
     local bid = app and app.bundleID and app:bundleID()
@@ -1241,6 +1248,65 @@ local function captureRetile(key, screen, byID, animates, makePlan, apply)
     return started
 end
 
+-- The tiles on show on `screen`, where they are now: { id =, win =, frame =,
+-- key = }, or nil where they can't stand in for the display (a maximized window,
+-- a scratchpad over a workspace, tiling off).
+local function tilesOnShow(screen)
+    if not S.tilingEnabled or not S.running.windowFilter then return nil end
+    local key, uuid = Tree.keyForScreen(screen), screen:getUUID()
+    if not key or S.untiled[key] or S.maximized[key] or not S.trees[key] then return nil end
+    if Spaces.beneath and Spaces.beneath(uuid) then return nil end
+    local ids = {}
+    for _, leaf in ipairs(Tree.leaves(S.trees[key])) do
+        local id = leaf.windowID
+        if not Spaces.isHidden(id) and not S.fullscreen[id] and not S.offSpace[id] and not S.autoFloat[id] then
+            ids[#ids + 1] = id
+        end
+    end
+    if #ids == 0 then return nil end
+    local bounds = require("hyprspoon.slide").bounds(ids) or {}
+    -- Not a parked window's last sliver (offFrame in native/slide.m).
+    local sf, out = inset(screen:frame(), 8), {}
+    for _, id in ipairs(ids) do
+        local f, win = bounds[id], Util.winByID[id]
+        if f and win and overlapsRect(f, sf) then out[#out + 1] = { id = id, win = win, frame = f, key = key } end
+    end
+    return #out > 0 and out or nil
+end
+
+-- The display of the window last focused, if it's tiled.
+local function focusedUUID()
+    local _, _, key = Tree.findByID(Util.focusHistory[1])
+    return key and Tree.keyUUID(key) or nil
+end
+
+-- experimental.captureRetile.cover: covers new window `win` where its app
+-- opened it with pictures of the tiles, taken beforehand, until the retile that
+-- places it carries them on. Only one that will be tiled here.
+local function coverNew(win)
+    local opt = (S.cfg.experimental or {}).captureRetile
+    if type(opt) ~= "table" or not opt.cover or Anim.windowDuration() <= 0 then return false end
+    if S.dragState or S.instantLayout or S.overviewOpen or spaceMoveTimer or hs.mouse.getButtons().left then return false end
+    local id = win:id()
+    if not id or Tree.findByID(id) or Spaces.isHidden(id) or Util.windowKind(win) ~= "standard" then return false end
+    local rule = Util.rulesFor(win)
+    if rule.workspace or rule.float or rule.pin or Float.shouldFloat(win) then return false end
+    local f = boundsOf(win, id)
+    if not f then return false end
+    local x, y = f.x + f.w / 2, f.y + f.h / 2
+    for _, screen in ipairs(hs.screen.allScreens()) do
+        local ff = screen:fullFrame()
+        if x >= ff.x and x < ff.x + ff.w and y >= ff.y and y < ff.y + ff.h then
+            local tiles = {}
+            for i, t in ipairs(tilesOnShow(screen) or {}) do
+                tiles[i] = { wid = t.id, from = plain(t.frame), to = plain(t.frame), ring = Border.ringFor(t.win) }
+            end
+            return #tiles > 0 and require("hyprspoon.slide").cover(screen, tiles) or false
+        end
+    end
+    return false
+end
+
 -- A BSP pass: `tree` in `area` (see captureRetile).
 local function captureTree(key, screen, tree, area, byID, full)
     return captureRetile(key, screen, byID, Anim.windowDuration() > 0, function()
@@ -1528,12 +1594,6 @@ local BSP_RETILE_DELAY = 0.06
 -- A window that opens exactly over another of its app's windows may be a new
 -- native tab, which the app's window list only settles on a moment later.
 -- Anything else can be placed the moment it appears.
-local function boundsOf(win, id)
-    local frames = Util.native and Util.native("frames")
-    local wsBounds = frames and frames.bounds and frames.bounds({ id })
-    return (wsBounds and wsBounds[id]) or win:frame()
-end
-
 local function mayBeTab(win)
     local id, pid = win:id(), win:pid()
     if not id or not pid then return false end
@@ -1682,6 +1742,7 @@ local function watchMaybeTab(win)
         local f = boundsOf(win, id)
         if f and math.abs(f.x - from.x) > 1
            and math.abs(f.w - from.w) <= 1 and math.abs(f.h - from.h) <= 1 then
+            coverNew(win)
             windowArrivedNow(win)
         else
             tabWatches[id] = hs.timer.doAfter(TAB_LOOK_AGAIN, look)
@@ -1835,6 +1896,8 @@ end
 -- see hyprspoon/scroll.lua).
 local function focused(id)
     Scroll.reveal(id)
+    local Slide = package.loaded["hyprspoon.slide"]
+    if Slide and Slide.warmSoon then Slide.warmSoon() end
     if not S.tilingEnabled or not id or next(S.maximized) == nil or S.autoFloat[id] then return end
     local _, _, key = Tree.findByID(id)
     if not key then return end
@@ -1953,6 +2016,9 @@ M.wasRecentlyCreated = wasRecentlyCreated
 M.markNewWindow = markNewWindow
 M.windowArrivedNow = windowArrivedNow
 M.watchMaybeTab = watchMaybeTab
+M.coverNew = coverNew
+M.tilesOnShow = tilesOnShow
+M.focusedUUID = focusedUUID
 M.snapshotChanged = snapshotChanged
 M.windowGone = windowGone
 M.scheduleRecheck = scheduleRecheck

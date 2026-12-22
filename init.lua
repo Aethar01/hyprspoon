@@ -1013,6 +1013,7 @@ function M:start(opts)
         end
         local isNew = not inFilter and win and created
         local immediateNew = isNew and not Layout.mayBeTab(win)
+        if immediateNew and Layout.coverNew then Layout.coverNew(win) end
         Layout.scheduleRetile(false, immediateNew)
         if immediateNew and Layout.windowArrivedNow then Layout.windowArrivedNow(win) end
         if isNew and not immediateNew and Layout.watchMaybeTab then Layout.watchMaybeTab(win) end
